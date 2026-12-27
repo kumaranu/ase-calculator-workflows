@@ -15,7 +15,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run an isolated-system single-point calculation.")
     parser.add_argument("--geometry", required=True, help="Single geometry in an ASE-supported format")
     parser.add_argument("--output", required=True, help="New output directory")
-    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k"))
+    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp"))
     parser.add_argument("--executable", required=True, help="Engine executable, or Python interpreter for Psi4/PySCF")
     parser.add_argument("--method", required=True, help="Engine-specific method, e.g. B3LYP")
     parser.add_argument("--basis", required=True, help="Engine-specific basis, e.g. def2-SVP")
@@ -25,6 +25,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cp2k-vacuum", type=float, help="CP2K vacuum padding in Angstrom on each side")
     parser.add_argument("--cp2k-cutoff", type=float, help="CP2K plane-wave cutoff in Ry")
     parser.add_argument("--cp2k-potential", help="CP2K pseudopotential name for every element")
+    parser.add_argument("--vasp-vacuum", type=float, help="VASP vacuum padding in Angstrom on each side")
+    parser.add_argument("--vasp-cutoff", type=float, help="VASP plane-wave cutoff in eV")
+    parser.add_argument("--vasp-setups", choices=("minimal", "recommended"), help="ASE VASP pseudopotential setup")
     args = parser.parse_args(argv)
     try:
         config = SinglePointConfig(
@@ -32,6 +35,8 @@ def main(argv: list[str] | None = None) -> int:
             args.multiplicity, args.executable, args.nprocs,
             cp2k_vacuum=args.cp2k_vacuum, cp2k_cutoff=args.cp2k_cutoff,
             cp2k_potential=args.cp2k_potential,
+            vasp_vacuum=args.vasp_vacuum, vasp_cutoff=args.vasp_cutoff,
+            vasp_setups=args.vasp_setups,
         )
         result = run_single_point(read_geometry(args.geometry), args.output, config)
     except (ValueError, OSError, RuntimeError, CalculatorError, CalledProcessError) as exc:

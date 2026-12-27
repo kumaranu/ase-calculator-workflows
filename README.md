@@ -1,8 +1,8 @@
 # ASE Calculator Workflows
 
 A standalone Python API and CLI for isolated-molecule **single-point energies**
-using ASE geometries with Gaussian, ORCA, NWChem, Psi4, PySCF, xTB, and CP2K. This
-is separate from the docking website and can be integrated later. Other
+using ASE geometries with Gaussian, ORCA, NWChem, Psi4, PySCF, xTB, CP2K, and
+VASP. This is separate from the docking website and can be integrated later. Other
 calculators and workflows are not yet implemented.
 
 **Research use only; not scientifically validated.** These calculations do
@@ -23,8 +23,8 @@ python -m pytest
 
 Install and configure the desired engine separately, including any required
 licenses, environment variables, runtime libraries, and scratch space. No
-engine is included. Gaussian, ORCA, NWChem, xTB, and CP2K require their executable
-path or name on PATH. xTB must support `--json`; GFN0-xTB may require its
+engine is included. Gaussian, ORCA, NWChem, xTB, CP2K, and VASP require their
+executable path or name on PATH. xTB must support `--json`; GFN0-xTB may require its
 parameter directory in `XTBPATH`. For Psi4 or PySCF, supply the path to a
 Python interpreter with ASE and the chosen engine installed; for Psi4 this
 is not the Psi4 command-line executable. Tests normally use simulated engines.
@@ -33,9 +33,18 @@ To also run the small integration tests:
 ```bash
 ASE_WORKFLOWS_PSI4_PYTHON=/path/to/psi4-env/bin/python python -m pytest
 ASE_WORKFLOWS_PYSCF_PYTHON=/path/to/pyscf-env/bin/python python -m pytest
+ASE_WORKFLOWS_GAUSSIAN_EXECUTABLE=/path/to/g16 python -m pytest
+ASE_WORKFLOWS_ORCA_EXECUTABLE=/path/to/orca python -m pytest
+ASE_WORKFLOWS_NWCHEM_EXECUTABLE=/path/to/nwchem python -m pytest
 ASE_WORKFLOWS_XTB_EXECUTABLE=/path/to/xtb python -m pytest
 CP2K_DATA_DIR=/path/to/cp2k/data ASE_WORKFLOWS_CP2K_EXECUTABLE=/path/to/cp2k.psmp python -m pytest
+VASP_PP_PATH=/path/to/vasp/potentials ASE_WORKFLOWS_VASP_EXECUTABLE=/path/to/vasp_std python -m pytest
 ```
+
+The optional engine tests include charged and open-shell examples and compare
+HF/STO-3G energies across the HF-capable engines for H, H2, and water. Supply
+any engine-specific data paths and runtime settings required by your installation.
+If NWChem requires `NWCHEM_BASIS_LIBRARY`, its directory path must end in `/`.
 
 ## Command line
 
@@ -68,6 +77,11 @@ ase-single-point --geometry water.xyz --output water-cp2k \
   --engine cp2k --executable /path/to/cp2k.psmp --method PBE \
   --basis DZVP-MOLOPT-SR-GTH --cp2k-potential GTH-PBE \
   --cp2k-vacuum 6 --cp2k-cutoff 400 --charge 0 --multiplicity 1 --nprocs 1
+
+ase-single-point --geometry water.xyz --output water-vasp \
+  --engine vasp --executable /path/to/vasp_std --method PBE --basis plane-wave \
+  --vasp-vacuum 8 --vasp-cutoff 500 --vasp-setups recommended \
+  --charge 0 --multiplicity 1 --nprocs 1
 ```
 
 Input must have exactly one geometry, explicit atoms including hydrogens, and
@@ -112,6 +126,33 @@ Singlets use restricted Kohn-Sham and higher multiplicities use unrestricted
 Kohn-Sham. Initial atomic charges and magnetic moments are ignored. `nprocs`
 sets the thread environment for one CP2K process; MPI is not launched.
 
+VASP requires a separately licensed VASP 6 executable and pseudopotentials.
+Configure ASE's `VASP_PP_PATH` to contain `potpaw_PBE`. ASE versions that
+support `VASP_PP_VERSION` can use it to select an installed versioned
+directory; older ASE versions reject it. Specify
+`--method PBE`, `--basis plane-wave`, a vacuum padding in Angstrom on each
+side, a plane-wave cutoff in eV, and ASE's `minimal` or `recommended`
+pseudopotential setup. Potentials must be uncompressed. The selected setup
+determines the potential for each element; per-element overrides are not
+supported here. Check that the selected potentials are appropriate, and
+converge the cutoff and cell size for the system. Example values are not
+universally sufficient.
+
+VASP always uses periodic boundary conditions: this workflow puts the molecule
+in an orthorhombic supercell and uses only the Gamma point. Periodic-image
+interactions remain; charged cells also have a compensating background. No
+finite-size, dipole, or charge correction is applied. Singlets use
+spin-unpolarized DFT. Higher multiplicities use collinear spin polarization
+with `NUPDOWN` set to multiplicity minus one and a uniform initial moment;
+this fixes spin projection, not necessarily a pure total-spin state. Initial
+atomic charges and magnetic moments are ignored. The workflow uses
+`PREC=Accurate`, `EDIFF=1e-6`, at most 100 SCF steps, Gaussian smearing
+(`ISMEAR=0`, `SIGMA=0.05` eV), no symmetry, and no ionic relaxation. The
+reported energy is ASE's energy without entropy, not VASP's free energy.
+Other numerical settings use VASP defaults. Use VASP directly for settings
+this workflow does not expose. `nprocs` sets the thread environment for one
+process; MPI is not launched.
+
 The output directory must not already exist. It contains engine input/output
 files, `geometry.xyz`, and `metadata.json` with the settings, ASE version, and
 energy in eV. Psi4 and PySCF also write input settings, calculator output,
@@ -120,13 +161,17 @@ metadata. PySCF also writes an SCF checkpoint. xTB writes `xtb.log` and
 `xtbout.json` and records its version in metadata; its log energy is checked
 against the JSON energy.
 CP2K writes `cp2k.inp` and `cp2k.log` and records its version in metadata.
+VASP writes its inputs, `OUTCAR`, `vasprun.xml`, `vasp.out`, and a worker log;
+metadata records its version, valence-electron count, and selected
+pseudopotential paths. Its output includes a `POTCAR` assembled from your
+licensed files; handle and share it according to your VASP license.
 The engine may create additional files. Metadata is written last; failure can
 leave a partial directory without metadata. Gaussian and ORCA must report
-normal termination, as must xTB and CP2K; NWChem must report its timing marker,
-and the Psi4 and PySCF Python calls must return successfully. PySCF and CP2K
-must also report SCF convergence. All engines must return a finite energy, but
-these checks do not establish scientific validity. Check the original engine
-output and convergence.
+normal termination, as must xTB, CP2K, and VASP; NWChem must report its timing
+marker, and the Psi4 and PySCF Python calls must return successfully. PySCF,
+CP2K, and VASP must also report SCF convergence. All engines must return a
+finite energy, but these checks do not establish scientific validity. Check
+the original engine output and convergence.
 
 ## Python API
 
@@ -144,6 +189,10 @@ print(result.energy_ev, result.metadata)
 For CP2K, set `engine="cp2k"` and pass `cp2k_vacuum` (Angstrom),
 `cp2k_cutoff` (Ry), and `cp2k_potential` to `SinglePointConfig` in addition to
 the common settings.
+
+For VASP, set `engine="vasp"` and pass `vasp_vacuum` (Angstrom),
+`vasp_cutoff` (eV), and `vasp_setups` (`"minimal"` or `"recommended"`) to
+`SinglePointConfig` in addition to the common settings.
 
 Calculations run local executables with the current user's permissions; only
 use trusted executables and inputs. A web service would need isolated workers,
