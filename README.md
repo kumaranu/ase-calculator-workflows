@@ -1,7 +1,7 @@
 # ASE Calculator Workflows
 
 A standalone Python API and CLI for isolated-molecule **single-point energies**
-using ASE geometries with Gaussian, ORCA, NWChem, Psi4, PySCF, and xTB. This
+using ASE geometries with Gaussian, ORCA, NWChem, Psi4, PySCF, xTB, and CP2K. This
 is separate from the docking website and can be integrated later. Other
 calculators and workflows are not yet implemented.
 
@@ -23,7 +23,7 @@ python -m pytest
 
 Install and configure the desired engine separately, including any required
 licenses, environment variables, runtime libraries, and scratch space. No
-engine is included. Gaussian, ORCA, NWChem, and xTB require their executable
+engine is included. Gaussian, ORCA, NWChem, xTB, and CP2K require their executable
 path or name on PATH. xTB must support `--json`; GFN0-xTB may require its
 parameter directory in `XTBPATH`. For Psi4 or PySCF, supply the path to a
 Python interpreter with ASE and the chosen engine installed; for Psi4 this
@@ -34,6 +34,7 @@ To also run the small integration tests:
 ASE_WORKFLOWS_PSI4_PYTHON=/path/to/psi4-env/bin/python python -m pytest
 ASE_WORKFLOWS_PYSCF_PYTHON=/path/to/pyscf-env/bin/python python -m pytest
 ASE_WORKFLOWS_XTB_EXECUTABLE=/path/to/xtb python -m pytest
+CP2K_DATA_DIR=/path/to/cp2k/data ASE_WORKFLOWS_CP2K_EXECUTABLE=/path/to/cp2k.psmp python -m pytest
 ```
 
 ## Command line
@@ -62,6 +63,11 @@ ase-single-point --geometry water.xyz --output water-pyscf \
 ase-single-point --geometry water.xyz --output water-xtb \
   --engine xtb --executable /path/to/xtb --method GFN2-xTB --basis none \
   --charge 0 --multiplicity 1 --nprocs 1
+
+ase-single-point --geometry water.xyz --output water-cp2k \
+  --engine cp2k --executable /path/to/cp2k.psmp --method PBE \
+  --basis DZVP-MOLOPT-SR-GTH --cp2k-potential GTH-PBE \
+  --cp2k-vacuum 6 --cp2k-cutoff 400 --charge 0 --multiplicity 1 --nprocs 1
 ```
 
 Input must have exactly one geometry, explicit atoms including hydrogens, and
@@ -89,6 +95,23 @@ setting and thread environment. Multiplicity minus one is passed as `--uhf`,
 the number of unpaired electrons; this does not enable xTB's spin-polarized
 mode. Initial atomic charges and magnetic moments are ignored.
 
+CP2K uses its command-line executable and currently supports PBE with the GPW
+method. Supply a basis from `BASIS_MOLOPT`, a pseudopotential from
+`GTH_POTENTIALS`, a vacuum padding in Angstrom on each side, and a plane-wave
+cutoff in Ry. Set `CP2K_DATA_DIR` if needed to locate those data files. The same
+basis and pseudopotential names are used for every element; select names
+available and appropriate for all atoms. The molecule is translated into an
+orthorhombic box with nonperiodic boundaries and the MT Poisson solver. Verify
+that the box is suitable for the solver and converge the vacuum, cutoff, basis,
+and other numerical settings for the intended system; the example values are
+not universally sufficient. SCF uses an atomic guess, an `EPS_SCF` of 1e-6,
+and at most 100 iterations; other CP2K numerical settings use engine defaults.
+Use CP2K directly when you need numerical settings that this workflow does not
+expose.
+Singlets use restricted Kohn-Sham and higher multiplicities use unrestricted
+Kohn-Sham. Initial atomic charges and magnetic moments are ignored. `nprocs`
+sets the thread environment for one CP2K process; MPI is not launched.
+
 The output directory must not already exist. It contains engine input/output
 files, `geometry.xyz`, and `metadata.json` with the settings, ASE version, and
 energy in eV. Psi4 and PySCF also write input settings, calculator output,
@@ -96,12 +119,14 @@ worker logs, and results, and record the worker's ASE and engine versions in
 metadata. PySCF also writes an SCF checkpoint. xTB writes `xtb.log` and
 `xtbout.json` and records its version in metadata; its log energy is checked
 against the JSON energy.
+CP2K writes `cp2k.inp` and `cp2k.log` and records its version in metadata.
 The engine may create additional files. Metadata is written last; failure can
 leave a partial directory without metadata. Gaussian and ORCA must report
-normal termination, as must xTB; NWChem must report its timing marker, and the
-Psi4 and PySCF Python calls must return successfully. PySCF must also report SCF
-convergence. All engines must return a finite energy, but these checks do not
-establish scientific validity. Check the original engine output and convergence.
+normal termination, as must xTB and CP2K; NWChem must report its timing marker,
+and the Psi4 and PySCF Python calls must return successfully. PySCF and CP2K
+must also report SCF convergence. All engines must return a finite energy, but
+these checks do not establish scientific validity. Check the original engine
+output and convergence.
 
 ## Python API
 
@@ -115,6 +140,10 @@ config = SinglePointConfig(
 result = run_single_point(read_geometry("water.xyz"), "water-orca", config)
 print(result.energy_ev, result.metadata)
 ```
+
+For CP2K, set `engine="cp2k"` and pass `cp2k_vacuum` (Angstrom),
+`cp2k_cutoff` (Ry), and `cp2k_potential` to `SinglePointConfig` in addition to
+the common settings.
 
 Calculations run local executables with the current user's permissions; only
 use trusted executables and inputs. A web service would need isolated workers,

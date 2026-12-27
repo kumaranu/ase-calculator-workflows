@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -169,6 +170,36 @@ if mode != "missing-termination":
     print("normal termination of xtb")
 """
 
+FAKE_CP2K = """\
+import json
+import os
+from pathlib import Path
+import sys
+
+mode = os.environ.get("FAKE_CP2K_MODE", "")
+Path("arguments.json").write_text(json.dumps({
+    "args": sys.argv[1:],
+    "threads": [os.environ.get(name) for name in
+                ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
+}))
+if mode == "failure":
+    sys.exit(7)
+if mode != "missing-version":
+    print(" CP2K| version string: CP2K version test")
+if mode == "unconverged":
+    print(" SCF run NOT converged")
+elif mode != "missing-convergence":
+    print(" SCF run converged in 7 steps")
+energy = "NaN" if mode == "nan" else "invalid" if mode == "invalid" else "-1.100000012300"
+unit = "[a.u.]:" if mode == "legacy-energy" else "[hartree]"
+if mode != "missing-energy":
+    print(f" ENERGY| Total FORCE_EVAL ( QS ) energy {unit} {energy}")
+if mode == "duplicate-energy":
+    print(f" ENERGY| Total FORCE_EVAL ( QS ) energy {unit} {energy}")
+if mode != "missing-termination":
+    print(" PROGRAM ENDED AT 2026-01-01")
+"""
+
 
 @pytest.fixture
 def molecule():
@@ -195,6 +226,127 @@ def fake_xtb(tmp_path):
     path.write_text(f"#!{sys.executable}\n" + FAKE_XTB)
     path.chmod(0o755)
     return str(path)
+
+
+@pytest.fixture
+def fake_cp2k(tmp_path):
+    path = tmp_path / "fake cp2k"
+    path.write_text(f"#!{sys.executable}\n" + FAKE_CP2K)
+    path.chmod(0o755)
+    return str(path)
+
+
+def cp2k_config(program, **overrides):
+    values = dict(method="PBE", basis="DZVP-MOLOPT-SR-GTH", cp2k_vacuum=6.0,
+                  cp2k_cutoff=400.0, cp2k_potential="GTH-PBE")
+    values.update(overrides)
+    return config("cp2k", program, **values)
+
+
+@pytest.mark.parametrize("charge,multiplicity,uks", [(0, 1, ".FALSE."), (1, 2, ".TRUE.")])
+def test_cp2k_single_point(tmp_path, molecule, fake_cp2k, monkeypatch, charge, multiplicity, uks):
+    molecule.positions += [5.0, -3.0, 2.0]
+    original_positions = molecule.positions.copy()
+    monkeypatch.setenv("OMP_NUM_THREADS", "97")
+    result = run_single_point(
+        molecule, tmp_path / "run with spaces",
+        cp2k_config(fake_cp2k, charge=charge, multiplicity=multiplicity),
+    )
+    arguments = json.loads((result.output_dir / "arguments.json").read_text())
+    assert arguments == {"args": ["-i", "cp2k.inp"], "threads": ["2", "2", "2"]}
+    assert os.environ["OMP_NUM_THREADS"] == "97"
+    content = (result.output_dir / "cp2k.inp").read_text()
+    assert f"CHARGE {charge}" in content and f"MULTIPLICITY {multiplicity}" in content
+    assert f"UKS {uks}" in content
+    assert "ABC [angstrom] 12 12 12.74" in content
+    assert "H 6 6 6" in content and "H 6 6 6.74" in content
+    assert "PERIODIC NONE" in content and "PSOLVER MT" in content
+    assert "CUTOFF [Ry] 400.0" in content
+    assert "BASIS_SET DZVP-MOLOPT-SR-GTH" in content and "POTENTIAL GTH-PBE" in content
+    assert "&XC_FUNCTIONAL PBE" in content
+    assert result.energy_ev == pytest.approx(-1.1000000123 * Hartree, abs=1e-10)
+    metadata = json.loads(result.metadata.read_text())
+    assert metadata["cp2k_version"] == "CP2K version test"
+    assert metadata["settings"]["cp2k_vacuum"] == 6.0
+    assert (molecule.positions == original_positions).all()
+    assert molecule.calc is None
+
+
+def test_cp2k_legacy_energy_format(tmp_path, molecule, fake_cp2k, monkeypatch):
+    monkeypatch.setenv("FAKE_CP2K_MODE", "legacy-energy")
+    result = run_single_point(molecule, tmp_path / "run", cp2k_config(fake_cp2k))
+    assert result.energy_ev == pytest.approx(-1.1000000123 * Hartree, abs=1e-10)
+
+
+@pytest.mark.parametrize("mode,message", [
+    ("failure", "CP2K failed"),
+    ("missing-termination", "normal termination"),
+    ("unconverged", "convergence"),
+    ("missing-convergence", "convergence"),
+    ("missing-energy", "one total energy"),
+    ("duplicate-energy", "one total energy"),
+    ("invalid", "invalid total energy"),
+    ("nan", "finite energy"),
+    ("missing-version", "version"),
+])
+def test_cp2k_failures_do_not_report_success(tmp_path, molecule, fake_cp2k, monkeypatch, mode, message):
+    monkeypatch.setenv("FAKE_CP2K_MODE", mode)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match=message):
+        run_single_point(molecule, output, cp2k_config(fake_cp2k))
+    assert not (output / "metadata.json").exists()
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "B3LYP"}, {"cp2k_vacuum": None}, {"cp2k_vacuum": 0},
+    {"cp2k_vacuum": float("nan")}, {"cp2k_vacuum": 1e308},
+    {"cp2k_cutoff": None}, {"cp2k_cutoff": -1}, {"cp2k_cutoff": True}, {"cp2k_cutoff": 10 ** 400},
+    {"cp2k_potential": None}, {"cp2k_potential": "GTH-PBE\n&END"},
+])
+def test_cp2k_invalid_settings_do_not_create_output(tmp_path, molecule, fake_cp2k, overrides):
+    with pytest.raises(ValueError):
+        run_single_point(molecule, tmp_path / "run", cp2k_config(fake_cp2k, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+def test_cp2k_options_rejected_for_other_engines(tmp_path, molecule):
+    with pytest.raises(ValueError, match="only be used"):
+        run_single_point(molecule, tmp_path / "run", config("orca", sys.executable, cp2k_vacuum=6.0))
+
+
+def test_cp2k_cli(tmp_path, fake_cp2k, capsys):
+    xyz = tmp_path / "h2.xyz"
+    xyz.write_text("2\nhydrogen\nH 0 0 0\nH 0 0 0.74\n")
+    args = ["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+            "--engine", "cp2k", "--executable", fake_cp2k, "--method", "PBE",
+            "--basis", "DZVP-MOLOPT-SR-GTH", "--charge", "0", "--multiplicity", "1",
+            "--cp2k-vacuum", "6", "--cp2k-cutoff", "400", "--cp2k-potential", "GTH-PBE"]
+    assert main(args) == 0
+    assert "Energy:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("symbols,positions,charge,multiplicity,energy_hartree", [
+    ("H2", [[0, 0, 0], [0, 0, 0.74]], 0, 1, -1.161622),
+    ("H2", [[0, 0, 0], [0, 0, 0.74]], 1, 2, -0.555465),
+    ("OH2", [[0, 0, 0], [0, 0.76, 0.59], [0, -0.76, 0.59]], 0, 1, -17.219628),
+])
+def test_installed_cp2k(tmp_path, symbols, positions, charge, multiplicity, energy_hartree):
+    program = os.environ.get("ASE_WORKFLOWS_CP2K_EXECUTABLE")
+    if not program:
+        pytest.skip("Set ASE_WORKFLOWS_CP2K_EXECUTABLE to a CP2K executable")
+    atoms = Atoms(symbols, positions=positions)
+    result = run_single_point(
+        atoms, tmp_path / "run with spaces",
+        cp2k_config(program, charge=charge, multiplicity=multiplicity, nprocs=1),
+    )
+    assert result.energy_ev / Hartree == pytest.approx(energy_hartree, abs=1e-3)
+    log = (result.output_dir / "cp2k.log").read_text()
+    assert "SCF run converged in" in log
+    assert "PROGRAM ENDED AT" in log
+    assert re.search(rf"(?m)^ DFT\| Charge[ \t]+{charge}[ \t]*$", log)
+    assert re.search(rf"(?m)^ DFT\| Multiplicity[ \t]+{multiplicity}[ \t]*$", log)
+    if multiplicity > 1:
+        assert "Spin unrestricted" in log
 
 
 @pytest.mark.parametrize("method,gfn", [
@@ -477,6 +629,7 @@ def test_real_ase_adapter_with_simulated_engine(tmp_path, molecule, engine, outp
     assert data["energy_ev"] == result.energy_ev
     assert data["settings"]["charge"] == 0
     assert data["settings"]["multiplicity"] == 1
+    assert "cp2k_vacuum" not in data["settings"]
     assert data["resolved_executable"] == program
     content = (result.output_dir / input_file).read_text()
     assert "HF" in content and "STO-3G" in content

@@ -12,6 +12,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 from typing import TypedDict
 
 import numpy as np
@@ -35,6 +36,9 @@ class SinglePointConfig:
     multiplicity: int
     executable: str
     nprocs: int = 1
+    cp2k_vacuum: float | None = None
+    cp2k_cutoff: float | None = None
+    cp2k_potential: str | None = None
 
 
 @dataclass(frozen=True)
@@ -59,8 +63,8 @@ def read_geometry(path: str | Path) -> Atoms:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb"):
-        raise ValueError("Engine must be 'gaussian', 'orca', 'nwchem', 'psi4', 'pyscf', or 'xtb'.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k"):
+        raise ValueError("Engine must be 'gaussian', 'orca', 'nwchem', 'psi4', 'pyscf', 'xtb', or 'cp2k'.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -82,12 +86,33 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             raise ValueError("xTB method must be GFN0-xTB, GFN1-xTB, or GFN2-xTB.")
         if config.basis.lower() != "none":
             raise ValueError("xTB has no separate basis set; use 'none'.")
+    cp2k_options = (config.cp2k_vacuum, config.cp2k_cutoff, config.cp2k_potential)
+    if config.engine == "cp2k":
+        if config.method.upper() != "PBE":
+            raise ValueError("CP2K currently supports only the PBE method.")
+        for name in ("cp2k_vacuum", "cp2k_cutoff"):
+            value = getattr(config, name)
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or value <= 0 or value > sys.float_info.max or not math.isfinite(value)):
+                raise ValueError(f"{name} must be a positive finite number.")
+        if not isinstance(config.cp2k_potential, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", config.cp2k_potential
+        ):
+            raise ValueError("cp2k_potential must be a single pseudopotential token.")
+    elif any(value is not None for value in cp2k_options):
+        raise ValueError("CP2K-specific options can only be used with the CP2K engine.")
     if len(atoms) == 0 or np.any(atoms.numbers <= 0):
         raise ValueError("A geometry with real atoms is required.")
     if atoms.pbc.any() or atoms.constraints:
         raise ValueError("Only non-periodic, unconstrained geometries are supported.")
     if not np.isfinite(atoms.positions).all():
         raise ValueError("Atomic coordinates must be finite.")
+    if config.engine == "cp2k":
+        assert config.cp2k_vacuum is not None
+        with np.errstate(over="ignore", invalid="ignore"):
+            cell = np.ptp(atoms.positions, axis=0) + 2 * float(config.cp2k_vacuum)
+        if not np.isfinite(cell).all():
+            raise ValueError("CP2K cell dimensions must be finite.")
     electrons = int(atoms.numbers.sum()) - config.charge
     unpaired = config.multiplicity - 1
     if electrons < 0 or unpaired > electrons or (electrons - unpaired) % 2:
@@ -98,6 +123,112 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
     if config.engine in ("psi4", "pyscf"):
         return Path(executable).absolute()
     return Path(executable).resolve()
+
+
+def _settings(config: SinglePointConfig) -> dict:
+    settings = asdict(config)
+    if config.engine != "cp2k":
+        for name in ("cp2k_vacuum", "cp2k_cutoff", "cp2k_potential"):
+            del settings[name]
+    return settings
+
+
+def _run_cp2k(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
+    assert config.cp2k_vacuum is not None
+    vacuum = float(config.cp2k_vacuum)
+    positions = atoms.positions - atoms.positions.min(axis=0) + vacuum
+    cell = np.ptp(atoms.positions, axis=0) + 2 * vacuum
+    coordinates = "\n".join(
+        f"      {symbol} {x:.16g} {y:.16g} {z:.16g}"
+        for symbol, (x, y, z) in zip(atoms.get_chemical_symbols(), positions)
+    )
+    kinds = "\n".join(
+        f"    &KIND {symbol}\n      BASIS_SET {config.basis}\n"
+        f"      POTENTIAL {config.cp2k_potential}\n    &END KIND"
+        for symbol in sorted(set(atoms.get_chemical_symbols()))
+    )
+    input_text = f"""\
+&GLOBAL
+  PROJECT calculation
+  RUN_TYPE ENERGY
+  PRINT_LEVEL MEDIUM
+&END GLOBAL
+&FORCE_EVAL
+  METHOD Quickstep
+  &DFT
+    BASIS_SET_FILE_NAME BASIS_MOLOPT
+    POTENTIAL_FILE_NAME GTH_POTENTIALS
+    CHARGE {config.charge}
+    MULTIPLICITY {config.multiplicity}
+    UKS {".TRUE." if config.multiplicity > 1 else ".FALSE."}
+    &MGRID
+      CUTOFF [Ry] {config.cp2k_cutoff}
+    &END MGRID
+    &QS
+      METHOD GPW
+    &END QS
+    &POISSON
+      PERIODIC NONE
+      PSOLVER MT
+    &END POISSON
+    &SCF
+      SCF_GUESS ATOMIC
+      EPS_SCF 1.0E-6
+      MAX_SCF 100
+    &END SCF
+    &XC
+      &XC_FUNCTIONAL PBE
+      &END XC_FUNCTIONAL
+    &END XC
+  &END DFT
+  &SUBSYS
+    &CELL
+      ABC [angstrom] {cell[0]:.16g} {cell[1]:.16g} {cell[2]:.16g}
+      PERIODIC NONE
+    &END CELL
+    &COORD
+{coordinates}
+    &END COORD
+{kinds}
+  &END SUBSYS
+&END FORCE_EVAL
+"""
+    write(output / "geometry.xyz", atoms, format="xyz")
+    (output / "cp2k.inp").write_text(input_text)
+    log_path = output / "cp2k.log"
+    env = os.environ.copy()
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        env[name] = str(config.nprocs)
+    with log_path.open("w") as log:
+        try:
+            subprocess.run(
+                [str(executable), "-i", "cp2k.inp"],
+                cwd=output, env=env, stdout=log, stderr=subprocess.STDOUT, check=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"CP2K failed; inspect {log_path}") from exc
+    log_text = log_path.read_text(errors="replace")
+    if "PROGRAM ENDED AT" not in log_text:
+        raise RuntimeError(f"CP2K did not report normal termination; inspect {log_path}")
+    if "SCF run NOT converged" in log_text or len(re.findall(r"SCF run converged in", log_text)) != 1:
+        raise RuntimeError(f"CP2K SCF did not report convergence; inspect {log_path}")
+    energies = re.findall(
+        r"(?m)^[ \t]*ENERGY\|[ \t]+Total FORCE_EVAL[ \t]*\([ \t]*QS[ \t]*\)"
+        r"[ \t]+energy[ \t]+\[(?:a\.u\.|hartree)\]:?[ \t]+(\S+)",
+        log_text,
+    )
+    if len(energies) != 1:
+        raise RuntimeError(f"CP2K did not report one total energy; inspect {log_path}")
+    try:
+        energy_hartree = float(energies[0].replace("D", "E"))
+    except ValueError as exc:
+        raise RuntimeError(f"CP2K reported an invalid total energy; inspect {log_path}") from exc
+    if not math.isfinite(energy_hartree):
+        raise RuntimeError(f"CP2K did not return a finite energy; inspect {log_path}")
+    versions = re.findall(r"(?m)^\s*CP2K\|\s+version string:\s*(\S.*?)\s*$", log_text)
+    if len(versions) != 1:
+        raise RuntimeError(f"CP2K did not report its version; inspect {log_path}")
+    return energy_hartree * Hartree, versions[0]
 
 
 def _run_xtb(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
@@ -161,7 +292,7 @@ def _run_python_engine(
 ) -> _PythonEngineResult:
     engine = config.engine
     write(output / "geometry.xyz", atoms, format="xyz")
-    (output / f"{engine}-input.json").write_text(json.dumps(asdict(config), indent=2) + "\n")
+    (output / f"{engine}-input.json").write_text(json.dumps(_settings(config), indent=2) + "\n")
     worker = Path(__file__).resolve().with_name(f"_{engine}_worker.py")
     worker_log = output / f"{engine}-worker.log"
     with worker_log.open("w") as log:
@@ -196,7 +327,11 @@ def run_single_point(
     work = atoms.copy()
     python_result = None
     xtb_version = None
-    if config.engine == "xtb":
+    cp2k_version = None
+    if config.engine == "cp2k":
+        energy, cp2k_version = _run_cp2k(work, output, config, executable)
+        log = output / "cp2k.log"
+    elif config.engine == "xtb":
         energy, xtb_version = _run_xtb(work, output, config, executable)
         log = output / "xtb.log"
     elif config.engine in ("psi4", "pyscf"):
@@ -257,12 +392,12 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "xtb"):
+    if config.engine not in ("psi4", "pyscf", "xtb", "cp2k"):
         write(output / "geometry.xyz", atoms, format="xyz")
     metadata = output / "metadata.json"
     metadata_data = {
         "energy_ev": energy,
-        "settings": asdict(config),
+        "settings": _settings(config),
         "resolved_executable": str(executable),
         "ase_version": python_result["ase_version"] if python_result is not None else version("ase"),
     }
@@ -270,5 +405,7 @@ def run_single_point(
         metadata_data[f"{config.engine}_version"] = python_result["engine_version"]
     if xtb_version is not None:
         metadata_data["xtb_version"] = xtb_version
+    if cp2k_version is not None:
+        metadata_data["cp2k_version"] = cp2k_version
     metadata.write_text(json.dumps(metadata_data, indent=2, allow_nan=False) + "\n")
     return SinglePointResult(energy, output, metadata)
