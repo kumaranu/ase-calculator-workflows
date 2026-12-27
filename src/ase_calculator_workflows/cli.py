@@ -15,7 +15,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run an isolated-system single-point calculation.")
     parser.add_argument("--geometry", required=True, help="Single geometry in an ASE-supported format")
     parser.add_argument("--output", required=True, help="New output directory")
-    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit"))
+    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims"))
     parser.add_argument("--executable", required=True, help="Engine executable, or Python interpreter for Psi4/PySCF/GPAW")
     parser.add_argument("--method", required=True, help="Engine-specific method, e.g. B3LYP")
     parser.add_argument("--basis", required=True, help="Engine-specific basis, e.g. def2-SVP")
@@ -45,6 +45,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--abinit-cutoff", type=float, help="ABINIT plane-wave cutoff in Hartree")
     parser.add_argument("--abinit-pseudopotential", nargs=2, action="append", metavar=("ELEMENT", "PSP8"),
                         help="Element and PSP8 path; repeat once for each element")
+    parser.add_argument("--aims-species-dir", help="FHI-aims species_defaults directory")
     args = parser.parse_args(argv)
     try:
         pseudos = args.espresso_pseudopotential
@@ -73,6 +74,7 @@ def main(argv: list[str] | None = None) -> int:
             lammps_cutoff=args.lammps_cutoff,
             abinit_vacuum=args.abinit_vacuum, abinit_cutoff=args.abinit_cutoff,
             abinit_pseudopotentials=dict(abinit_pseudos) if abinit_pseudos is not None else None,
+            aims_species_dir=args.aims_species_dir,
         )
         result = run_single_point(read_geometry(args.geometry), args.output, config)
     except (ValueError, OSError, RuntimeError, CalculatorError, CalledProcessError) as exc:
