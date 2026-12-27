@@ -89,8 +89,8 @@ def _validate_positive_setting(config: SinglePointConfig, name: str) -> None:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb"):
-        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, or dftb.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem"):
+        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, or qchem.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -107,6 +107,11 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             raise ValueError("NWChem method must be HF, PBE, or B3LYP.")
     if config.engine == "pyscf" and config.method.upper() not in ("HF", "PBE", "B3LYP"):
         raise ValueError("PySCF method must be HF, PBE, or B3LYP.")
+    if config.engine == "qchem":
+        if config.method.upper() not in ("HF", "PBE", "B3LYP"):
+            raise ValueError("Q-Chem method must be HF, PBE, or B3LYP.")
+        if config.basis.lower() in ("gen", "mixed"):
+            raise ValueError("Q-Chem requires a built-in basis set.")
     if config.engine == "xtb":
         if config.method.lower() not in _XTB_METHODS:
             raise ValueError("xTB method must be GFN0-xTB, GFN1-xTB, or GFN2-xTB.")
@@ -254,6 +259,55 @@ def _settings(config: SinglePointConfig) -> dict:
         for name in ("dftb_slako_dir", "dftb_max_angular_momentum"):
             del settings[name]
     return settings
+
+
+def _run_qchem(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
+    geometry = "\n".join(
+        f"{atom.symbol} " + " ".join(f"{coordinate:.16g}" for coordinate in atom.position)
+        for atom in atoms
+    )
+    unrestricted = "true" if config.multiplicity > 1 else "false"
+    (output / "qchem.in").write_text(
+        f"$molecule\n{config.charge} {config.multiplicity}\n{geometry}\n$end\n\n"
+        f"$rem\nJOBTYPE SP\nMETHOD {config.method}\nBASIS {config.basis}\n"
+        f"UNRESTRICTED {unrestricted}\nSYM_IGNORE TRUE\n$end\n"
+    )
+    write(output / "geometry.xyz", atoms, format="xyz")
+    log_path = output / "qchem.out"
+    launcher_log = output / "qchem-launcher.log"
+    env = os.environ.copy()
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        env[name] = str(config.nprocs)
+    with launcher_log.open("w") as log:
+        try:
+            subprocess.run(
+                [str(executable), "-nt", str(config.nprocs), "qchem.in", "qchem.out"],
+                cwd=output, env=env, stdout=log, stderr=subprocess.STDOUT, check=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"Q-Chem failed; inspect {launcher_log} and {log_path}") from exc
+    try:
+        text = log_path.read_text(errors="replace")
+    except OSError as exc:
+        raise RuntimeError(f"Q-Chem did not produce output; inspect {launcher_log}") from exc
+    if "Thank you very much for using Q-Chem" not in text:
+        raise RuntimeError(f"Q-Chem did not report normal termination; inspect {log_path}")
+    if ("SCF failed to converge" in text or "ERROR: alpha_min" in text
+            or "Convergence criterion met" not in text):
+        raise RuntimeError(f"Q-Chem did not report SCF convergence; inspect {log_path}")
+    energies = re.findall(r"(?m)^\s*Total energy in the final basis set\s*=\s*(\S+)", text)
+    if len(energies) != 1:
+        raise RuntimeError(f"Q-Chem did not report one final energy; inspect {log_path}")
+    try:
+        energy = float(energies[0].replace("D", "E").replace("d", "e"))
+    except ValueError as exc:
+        raise RuntimeError(f"Q-Chem reported an invalid energy; inspect {log_path}") from exc
+    if not math.isfinite(energy):
+        raise RuntimeError(f"Q-Chem did not return a finite energy; inspect {log_path}")
+    versions = set(re.findall(r"(?m)^\s*Q-Chem\s+(\d+(?:\.\d+)+)\s*,", text))
+    if len(versions) != 1:
+        raise RuntimeError(f"Q-Chem did not report one version; inspect {log_path}")
+    return energy * Hartree, versions.pop()
 
 
 def _run_espresso(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
@@ -615,8 +669,12 @@ def run_single_point(
     cp2k_version = None
     espresso_version = None
     dftb_version = None
+    qchem_version = None
     vasp_result = None
-    if config.engine == "espresso":
+    if config.engine == "qchem":
+        energy, qchem_version = _run_qchem(work, output, config, executable)
+        log = output / "qchem.out"
+    elif config.engine == "espresso":
         energy, espresso_version = _run_espresso(work, output, config, executable)
         log = output / "espresso.pwo"
     elif config.engine == "dftb":
@@ -690,7 +748,7 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso", "dftb"):
+    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem"):
         write(output / "geometry.xyz", atoms, format="xyz")
     metadata = output / "metadata.json"
     metadata_data = {
@@ -709,6 +767,8 @@ def run_single_point(
         metadata_data["espresso_version"] = espresso_version
     if dftb_version is not None:
         metadata_data["dftb_version"] = dftb_version
+    if qchem_version is not None:
+        metadata_data["qchem_version"] = qchem_version
     if vasp_result is not None:
         metadata_data["vasp_version"] = vasp_result["vasp_version"]
         metadata_data["vasp_pseudopotentials"] = vasp_result["pseudopotentials"]

@@ -299,6 +299,42 @@ if mode != "missing-completion":
     print("DFTB+ running times")
 """
 
+FAKE_QCHEM = """\
+import json
+import os
+from pathlib import Path
+import sys
+
+mode = os.environ.get("FAKE_QCHEM_MODE", "")
+Path("arguments.json").write_text(json.dumps({
+    "args": sys.argv[1:],
+    "threads": [os.environ.get(name) for name in
+                ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
+}))
+if mode == "failure":
+    print("simulated failure", file=sys.stderr)
+    sys.exit(7)
+if mode == "missing-output":
+    sys.exit(0)
+lines = []
+if mode != "missing-version":
+    lines.append(" Q-Chem 6.2, Q-Chem, Inc.")
+if mode != "missing-convergence":
+    lines.append("Convergence criterion met")
+if mode == "unconverged":
+    lines.append("SCF failed to converge")
+if mode == "alpha-error":
+    lines.append("ERROR: alpha_min")
+energy = "NaN" if mode == "nan" else "invalid" if mode == "invalid" else "-1.1000000123D+00"
+if mode != "missing-energy":
+    lines.append(f" Total energy in the final basis set = {energy}")
+if mode == "duplicate-energy":
+    lines.append(f" Total energy in the final basis set = {energy}")
+if mode != "missing-termination":
+    lines.append("Thank you very much for using Q-Chem")
+Path(sys.argv[-1]).write_text("\\n".join(lines) + "\\n")
+"""
+
 FAKE_VASP = """\
 import json
 import os
@@ -398,6 +434,14 @@ def fake_xtb(tmp_path):
 def fake_cp2k(tmp_path):
     path = tmp_path / "fake cp2k"
     path.write_text(f"#!{sys.executable}\n" + FAKE_CP2K)
+    path.chmod(0o755)
+    return str(path)
+
+
+@pytest.fixture
+def fake_qchem(tmp_path):
+    path = tmp_path / "fake qchem"
+    path.write_text(f"#!{sys.executable}\n" + FAKE_QCHEM)
     path.chmod(0o755)
     return str(path)
 
@@ -1570,6 +1614,78 @@ def test_nonfinite_orca_energy_is_rejected(tmp_path, molecule):
     assert not (tmp_path / "run" / "metadata.json").exists()
 
 
+@pytest.mark.parametrize("method,charge,multiplicity", [
+    ("HF", 0, 1), ("PBE", 1, 2), ("B3LYP", -1, 2),
+])
+def test_qchem_single_point(tmp_path, water, fake_qchem, monkeypatch, method, charge, multiplicity):
+    water.positions += [5.123456789, -3.0, 2.0]
+    original = water.positions.copy()
+    water.set_initial_magnetic_moments([2, -1, -1])
+    monkeypatch.setenv("OMP_NUM_THREADS", "97")
+    result = run_single_point(
+        water, tmp_path / "run with spaces",
+        config("qchem", fake_qchem, method=method, basis="6-31G",
+               charge=charge, multiplicity=multiplicity, nprocs=3),
+    )
+    content = (result.output_dir / "qchem.in").read_text()
+    assert f"METHOD {method}" in content and "BASIS 6-31G" in content
+    assert f"{charge} {multiplicity}" in content and "JOBTYPE SP" in content
+    assert f"UNRESTRICTED {'true' if multiplicity > 1 else 'false'}" in content
+    assert "SYM_IGNORE TRUE" in content
+    rows = [line.split() for line in content.splitlines()
+            if line.split() and line.split()[0] in ("O", "H")]
+    assert [row[0] for row in rows] == ["O", "H", "H"]
+    assert [[float(value) for value in row[1:]] for row in rows] == pytest.approx(original, abs=1e-12, rel=0)
+    assert json.loads((result.output_dir / "arguments.json").read_text()) == {
+        "args": ["-nt", "3", "qchem.in", "qchem.out"], "threads": ["3"] * 3,
+    }
+    assert os.environ["OMP_NUM_THREADS"] == "97"
+    assert result.energy_ev == pytest.approx(-1.1000000123 * Hartree)
+    metadata = json.loads(result.metadata.read_text())
+    assert metadata["qchem_version"] == "6.2"
+    assert metadata["settings"]["engine"] == "qchem"
+    assert "espresso_vacuum" not in metadata["settings"]
+    assert read_geometry(result.output_dir / "geometry.xyz").positions == pytest.approx(original, abs=1e-8)
+    assert water.positions == pytest.approx(original)
+    assert water.get_initial_magnetic_moments().tolist() == [2, -1, -1]
+    assert water.calc is None
+
+
+@pytest.mark.parametrize("mode,message", [
+    ("failure", "failed"), ("missing-output", "did not produce output"),
+    ("missing-termination", "normal termination"), ("unconverged", "SCF convergence"),
+    ("alpha-error", "SCF convergence"),
+    ("missing-convergence", "SCF convergence"), ("missing-energy", "one final energy"),
+    ("duplicate-energy", "one final energy"), ("invalid", "invalid energy"),
+    ("nan", "finite energy"), ("missing-version", "version"),
+])
+def test_qchem_failures_are_reported(tmp_path, molecule, fake_qchem, monkeypatch, mode, message):
+    monkeypatch.setenv("FAKE_QCHEM_MODE", mode)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match=message):
+        run_single_point(molecule, output, config("qchem", fake_qchem))
+    assert not (output / "metadata.json").exists()
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "MP2"}, {"basis": "gen"}, {"basis": "mixed"},
+])
+def test_qchem_unsupported_settings_are_rejected(tmp_path, molecule, fake_qchem, overrides):
+    with pytest.raises(ValueError, match="Q-Chem"):
+        run_single_point(molecule, tmp_path / "run", config("qchem", fake_qchem, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+def test_qchem_cli(tmp_path, fake_qchem, capsys):
+    xyz = tmp_path / "h2.xyz"
+    xyz.write_text("2\nhydrogen\nH 0 0 0\nH 0 0 0.74\n")
+    args = ["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+            "--engine", "qchem", "--executable", fake_qchem, "--method", "HF",
+            "--basis", "STO-3G", "--charge", "0", "--multiplicity", "1"]
+    assert main(args) == 0
+    assert "Energy:" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("method,expected", [
     ("HF", ("task scf energy", "rhf")),
     ("PBE", ("task dft energy", "xc xpbe96 cpbe96")),
@@ -1649,6 +1765,7 @@ def test_nwchem_cli(tmp_path, capsys):
     ("nwchem", "ASE_WORKFLOWS_NWCHEM_EXECUTABLE"),
     ("psi4", "ASE_WORKFLOWS_PSI4_PYTHON"),
     ("pyscf", "ASE_WORKFLOWS_PYSCF_PYTHON"),
+    ("qchem", "ASE_WORKFLOWS_QCHEM_EXECUTABLE"),
 ])
 @pytest.mark.parametrize("symbols,positions,charge,multiplicity,energy_hartree", [
     ("H2", [[0, 0, 0], [0, 0, 0.74]], 0, 1, -1.1167593),
@@ -1693,6 +1810,23 @@ def test_installed_nwchem_dft_reference(tmp_path, method, charge, multiplicity, 
     assert result.energy_ev / Hartree == pytest.approx(energy_hartree, abs=3e-3)
 
 
+@pytest.mark.parametrize("method,charge,multiplicity,energy_hartree", [
+    ("PBE", 0, 1, -1.1520728), ("B3LYP", 0, 1, -1.1654184),
+    ("PBE", 1, 2, -0.5405484), ("B3LYP", 1, 2, -0.5423461),
+])
+def test_installed_qchem_dft_reference(tmp_path, method, charge, multiplicity, energy_hartree):
+    program = os.environ.get("ASE_WORKFLOWS_QCHEM_EXECUTABLE")
+    if not program:
+        pytest.skip("Set ASE_WORKFLOWS_QCHEM_EXECUTABLE to a licensed Q-Chem executable")
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
+    result = run_single_point(
+        atoms, tmp_path / "run",
+        config("qchem", program, method=method, charge=charge, multiplicity=multiplicity, nprocs=1),
+    )
+    assert result.energy_ev / Hartree == pytest.approx(energy_hartree, abs=3e-3)
+    assert json.loads(result.metadata.read_text())["qchem_version"]
+
+
 @pytest.mark.parametrize("engine,overrides", [
     ("gaussian", {}),
     ("orca", {}),
@@ -1707,6 +1841,7 @@ def test_installed_nwchem_dft_reference(tmp_path, method, charge, multiplicity, 
     ("espresso", {"method": "PBE", "basis": "plane-wave", "espresso_vacuum": 6,
                   "espresso_ecutwfc": 50, "espresso_ecutrho": 400}),
     ("dftb", {"method": "SCC-DFTB", "basis": "slater-koster"}),
+    ("qchem", {}),
 ])
 @pytest.mark.parametrize("geometry_problem", ["empty", "nonfinite", "periodic", "constrained"])
 def test_all_engines_reject_invalid_geometry_before_creating_output(
