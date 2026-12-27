@@ -2,7 +2,7 @@
 
 A standalone Python API and CLI for isolated-molecule **single-point energies**
 using ASE geometries with Gaussian, ORCA, NWChem, Psi4, PySCF, xTB, CP2K,
-VASP, and GPAW. This is separate from the docking website and can be integrated later. Other
+VASP, GPAW, and DFTB+. This is separate from the docking website and can be integrated later. Other
 calculators and workflows are not yet implemented.
 
 **Research use only; not scientifically validated.** These calculations do
@@ -23,7 +23,7 @@ python -m pytest
 
 Install and configure the desired engine separately, including any required
 licenses, environment variables, runtime libraries, and scratch space. No
-engine is included. Gaussian, ORCA, NWChem, xTB, CP2K, and VASP require their
+engine is included. Gaussian, ORCA, NWChem, xTB, CP2K, VASP, and DFTB+ require their
 executable path or name on PATH. xTB must support `--json`; GFN0-xTB may require its
 parameter directory in `XTBPATH`. For Psi4, PySCF, or GPAW, supply the path to a
 Python interpreter with ASE and the chosen engine installed; for Psi4 this
@@ -42,7 +42,11 @@ ASE_WORKFLOWS_NWCHEM_EXECUTABLE=/path/to/nwchem python -m pytest
 ASE_WORKFLOWS_XTB_EXECUTABLE=/path/to/xtb python -m pytest
 CP2K_DATA_DIR=/path/to/cp2k/data ASE_WORKFLOWS_CP2K_EXECUTABLE=/path/to/cp2k.psmp python -m pytest
 VASP_PP_PATH=/path/to/vasp/potentials ASE_WORKFLOWS_VASP_EXECUTABLE=/path/to/vasp_std python -m pytest
+ASE_WORKFLOWS_DFTB_EXECUTABLE=/path/to/dftb+ ASE_WORKFLOWS_DFTB_SLAKO_DIR=/path/to/mio-1-1 python -m pytest
 ```
+
+The DFTB+ integration tests require a compatible Slater-Koster set containing
+H-H, H-O, O-H, and O-O parameters, such as mio-1-1.
 
 The optional engine tests include charged and open-shell examples and compare
 HF/STO-3G energies across the HF-capable engines for H, H2, and water. Supply
@@ -89,6 +93,12 @@ ase-single-point --geometry water.xyz --output water-vasp \
 ase-single-point --geometry water.xyz --output water-gpaw \
   --engine gpaw --executable /path/to/gpaw-env/bin/python --method PBE --basis grid \
   --gpaw-vacuum 8 --gpaw-grid-spacing 0.2 --charge 0 --multiplicity 1 --nprocs 1
+
+ase-single-point --geometry water.xyz --output water-dftb \
+  --engine dftb --executable /path/to/dftb+ --method SCC-DFTB --basis slater-koster \
+  --dftb-slako-dir /path/to/mio-1-1 \
+  --dftb-angular-momentum H s --dftb-angular-momentum O p \
+  --charge 0 --multiplicity 1 --nprocs 1
 ```
 
 Input must have exactly one geometry, explicit atoms including hydrogens, and
@@ -174,6 +184,20 @@ Fermi-Dirac, symmetry is disabled, and other settings use GPAW defaults.
 `nprocs` sets the thread environment for one process; MPI is not launched.
 Use GPAW directly for other modes or numerical settings.
 
+DFTB+ uses the self-consistent-charge DFTB (SCC-DFTB/DFTB2) Hamiltonian for
+nonperiodic molecules. Supply a compatible Slater-Koster parameter directory
+containing `ELEMENT-ELEMENT.skf` for every ordered pair of elements, and the
+maximum angular momentum (`s`, `p`, `d`, or `f`) for each element. Select
+these settings using the parameter set's documentation; do not mix
+incompatible parameter sets. DFTB+ supports only singlets in this workflow,
+including charged singlets. Initial atomic charges and magnetic moments are
+ignored. The SCC tolerance is 1e-8 electrons, with at most 200 iterations;
+third-order corrections, dispersion, and other optional models are not
+enabled. Other settings use DFTB+ defaults. `nprocs` sets the thread
+environment for one process; MPI is not launched. Verify that the chosen
+parameters and method are suitable for the system; use DFTB+ directly for
+additional methods and spin-polarized calculations.
+
 The output directory must not already exist. It contains engine input/output
 files, `geometry.xyz`, and `metadata.json` with the settings, ASE version, and
 energy in eV. Psi4 and PySCF also write input settings, calculator output,
@@ -184,15 +208,18 @@ against the JSON energy.
 CP2K writes `cp2k.inp` and `cp2k.log` and records its version in metadata.
 GPAW writes input settings, `gpaw.log`, a worker log, and results; metadata
 records the worker's ASE and GPAW versions.
+DFTB+ writes `dftb_in.hsd`, `geometry.gen`, `dftb.log`, `detailed.out`, and
+copies the required parameter files into `slakos/`; metadata records its
+version. Handle and cite the copied parameters according to their licenses.
 VASP writes its inputs, `OUTCAR`, `vasprun.xml`, `vasp.out`, and a worker log;
 metadata records its version, valence-electron count, and selected
 pseudopotential paths. Its output includes a `POTCAR` assembled from your
 licensed files; handle and share it according to your VASP license.
 The engine may create additional files. Metadata is written last; failure can
 leave a partial directory without metadata. Gaussian and ORCA must report
-normal termination, as must xTB, CP2K, and VASP; NWChem must report its timing
+normal termination, as must xTB, CP2K, VASP, and DFTB+; NWChem must report its timing
 marker, and the Psi4, PySCF, and GPAW Python calls must return successfully. PySCF,
-CP2K, VASP, and GPAW must also converge their SCF calculations. All engines must return a
+CP2K, VASP, GPAW, and DFTB+ must also converge their SCF calculations. All engines must return a
 finite energy, but these checks do not establish scientific validity. Check
 the original engine output and convergence.
 
@@ -219,6 +246,10 @@ For VASP, set `engine="vasp"` and pass `vasp_vacuum` (Angstrom),
 
 For GPAW, set `engine="gpaw"` and pass `gpaw_vacuum` and
 `gpaw_grid_spacing` (both in Angstrom) to `SinglePointConfig`.
+
+For DFTB+, set `engine="dftb"` and pass `dftb_slako_dir` and
+`dftb_max_angular_momentum` (a dictionary mapping element symbols to shell
+labels) to `SinglePointConfig`.
 
 Calculations run local executables with the current user's permissions; only
 use trusted executables and inputs. A web service would need isolated workers,

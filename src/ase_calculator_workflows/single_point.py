@@ -44,6 +44,8 @@ class SinglePointConfig:
     vasp_setups: str | None = None
     gpaw_vacuum: float | None = None
     gpaw_grid_spacing: float | None = None
+    dftb_slako_dir: str | None = None
+    dftb_max_angular_momentum: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -82,8 +84,8 @@ def _validate_positive_setting(config: SinglePointConfig, name: str) -> None:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw"):
-        raise ValueError("Engine must be 'gaussian', 'orca', 'nwchem', 'psi4', 'pyscf', 'xtb', 'cp2k', 'vasp', or 'gpaw'.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "dftb"):
+        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, or dftb.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -142,6 +144,25 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             _validate_positive_setting(config, name)
     elif any(value is not None for value in gpaw_options):
         raise ValueError("GPAW-specific options can only be used with the GPAW engine.")
+    dftb_options = (config.dftb_slako_dir, config.dftb_max_angular_momentum)
+    if config.engine == "dftb":
+        if config.method.lower() != "scc-dftb" or config.basis.lower() != "slater-koster":
+            raise ValueError("DFTB+ requires method 'SCC-DFTB' and basis 'slater-koster'.")
+        if config.multiplicity != 1:
+            raise ValueError("DFTB+ currently supports only singlet calculations.")
+        angular = config.dftb_max_angular_momentum
+        if (not isinstance(angular, dict) or set(angular) != set(atoms.get_chemical_symbols())
+                or any(value not in ("s", "p", "d", "f") for value in angular.values())):
+            raise ValueError("DFTB+ requires an s, p, d, or f maximum angular momentum for each element.")
+        if not isinstance(config.dftb_slako_dir, str) or not Path(config.dftb_slako_dir).is_dir():
+            raise ValueError("DFTB+ requires an existing Slater-Koster directory.")
+        for first in angular:
+            for second in angular:
+                path = Path(config.dftb_slako_dir) / f"{first}-{second}.skf"
+                if not path.is_file():
+                    raise ValueError(f"DFTB+ Slater-Koster file is missing: {path}")
+    elif any(value is not None for value in dftb_options):
+        raise ValueError("DFTB+-specific options can only be used with the DFTB+ engine.")
     if len(atoms) == 0 or np.any(atoms.numbers <= 0):
         raise ValueError("A geometry with real atoms is required.")
     if atoms.pbc.any() or atoms.constraints:
@@ -182,7 +203,83 @@ def _settings(config: SinglePointConfig) -> dict:
     if config.engine != "gpaw":
         for name in ("gpaw_vacuum", "gpaw_grid_spacing"):
             del settings[name]
+    if config.engine != "dftb":
+        for name in ("dftb_slako_dir", "dftb_max_angular_momentum"):
+            del settings[name]
     return settings
+
+
+def _run_dftb(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
+    assert config.dftb_slako_dir is not None
+    assert config.dftb_max_angular_momentum is not None
+    write(output / "geometry.xyz", atoms, format="xyz")
+    write(output / "geometry.gen", atoms, format="gen")
+    slakos = output / "slakos"
+    slakos.mkdir()
+    angular = config.dftb_max_angular_momentum
+    for first in angular:
+        for second in angular:
+            filename = f"{first}-{second}.skf"
+            shutil.copyfile(Path(config.dftb_slako_dir) / filename, slakos / filename)
+    shells = "\n".join(f'    {symbol} = "{value}"' for symbol, value in sorted(angular.items()))
+    (output / "dftb_in.hsd").write_text(f"""\
+Geometry = GenFormat {{
+  <<< "geometry.gen"
+}}
+Hamiltonian = DFTB {{
+  Scc = Yes
+  SccTolerance = 1.0e-8
+  MaxSccIterations = 200
+  Charge = {config.charge}
+  SlaterKosterFiles = Type2FileNames {{
+    Prefix = "slakos/"
+    Separator = "-"
+    Suffix = ".skf"
+  }}
+  MaxAngularMomentum {{
+{shells}
+  }}
+}}
+ParserOptions {{
+  ParserVersion = 12
+}}
+""")
+    log_path = output / "dftb.log"
+    env = os.environ.copy()
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        env[name] = str(config.nprocs)
+    with log_path.open("w") as log:
+        try:
+            subprocess.run([str(executable)], cwd=output, env=env, stdout=log,
+                           stderr=subprocess.STDOUT, check=True)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"DFTB+ failed; inspect {log_path}") from exc
+    log_text = log_path.read_text(errors="replace")
+    if "DFTB+ running times" not in log_text:
+        raise RuntimeError(f"DFTB+ did not report normal completion; inspect {log_path}")
+    detail_path = output / "detailed.out"
+    try:
+        detail = detail_path.read_text(errors="replace")
+    except OSError as exc:
+        raise RuntimeError(f"DFTB+ did not produce detailed output; inspect {log_path}") from exc
+    if ("SCC is NOT converged" in log_text or "SCC is NOT converged" in detail
+            or len(re.findall(r"(?m)^\s*SCC converged\s*$", detail)) != 1):
+        raise RuntimeError(f"DFTB+ did not report SCC convergence; inspect {log_path}")
+    if "Total Energy:" not in log_text:
+        raise RuntimeError(f"DFTB+ did not report a total energy; inspect {log_path}")
+    energies = re.findall(r"(?m)^\s*Total Energy:\s*(\S+)\s+H\b", log_text)
+    if len(energies) != 1:
+        raise RuntimeError(f"DFTB+ did not report one total energy; inspect {log_path}")
+    try:
+        energy = float(energies[0].replace("D", "E"))
+    except ValueError as exc:
+        raise RuntimeError(f"DFTB+ reported an invalid energy; inspect {log_path}") from exc
+    if not math.isfinite(energy):
+        raise RuntimeError(f"DFTB+ did not return a finite energy; inspect {log_path}")
+    versions = re.findall(r"(?m)^\s*\|?\s*DFTB\+\s+release\s+(\S+)", log_text)
+    if len(versions) != 1:
+        raise RuntimeError(f"DFTB+ did not report its version; inspect {log_path}")
+    return energy * Hartree, versions[0]
 
 
 def _run_vasp(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> _VaspResult:
@@ -404,8 +501,12 @@ def run_single_point(
     python_result = None
     xtb_version = None
     cp2k_version = None
+    dftb_version = None
     vasp_result = None
-    if config.engine == "vasp":
+    if config.engine == "dftb":
+        energy, dftb_version = _run_dftb(work, output, config, executable)
+        log = output / "dftb.log"
+    elif config.engine == "vasp":
         vasp_result = _run_vasp(work, output, config, executable)
         energy = float(vasp_result["energy_ev"])
         log = output / "OUTCAR"
@@ -473,7 +574,7 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp"):
+    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "dftb"):
         write(output / "geometry.xyz", atoms, format="xyz")
     metadata = output / "metadata.json"
     metadata_data = {
@@ -488,6 +589,8 @@ def run_single_point(
         metadata_data["xtb_version"] = xtb_version
     if cp2k_version is not None:
         metadata_data["cp2k_version"] = cp2k_version
+    if dftb_version is not None:
+        metadata_data["dftb_version"] = dftb_version
     if vasp_result is not None:
         metadata_data["vasp_version"] = vasp_result["vasp_version"]
         metadata_data["vasp_pseudopotentials"] = vasp_result["pseudopotentials"]

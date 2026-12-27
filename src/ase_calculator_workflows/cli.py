@@ -15,7 +15,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run an isolated-system single-point calculation.")
     parser.add_argument("--geometry", required=True, help="Single geometry in an ASE-supported format")
     parser.add_argument("--output", required=True, help="New output directory")
-    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw"))
+    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "dftb"))
     parser.add_argument("--executable", required=True, help="Engine executable, or Python interpreter for Psi4/PySCF/GPAW")
     parser.add_argument("--method", required=True, help="Engine-specific method, e.g. B3LYP")
     parser.add_argument("--basis", required=True, help="Engine-specific basis, e.g. def2-SVP")
@@ -30,8 +30,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--vasp-setups", choices=("minimal", "recommended"), help="ASE VASP pseudopotential setup")
     parser.add_argument("--gpaw-vacuum", type=float, help="GPAW vacuum padding in Angstrom on each side")
     parser.add_argument("--gpaw-grid-spacing", type=float, help="GPAW real-space grid spacing in Angstrom")
+    parser.add_argument("--dftb-slako-dir", help="Directory containing DFTB+ ELEMENT-ELEMENT.skf files")
+    parser.add_argument("--dftb-angular-momentum", nargs=2, action="append", metavar=("ELEMENT", "SHELL"),
+                        help="Maximum angular momentum (s, p, d, or f) for each element")
     args = parser.parse_args(argv)
     try:
+        angular = args.dftb_angular_momentum
+        if angular is not None and len(dict(angular)) != len(angular):
+            raise ValueError("Specify each DFTB+ element only once.")
         config = SinglePointConfig(
             args.engine, args.method, args.basis, args.charge,
             args.multiplicity, args.executable, args.nprocs,
@@ -40,6 +46,8 @@ def main(argv: list[str] | None = None) -> int:
             vasp_vacuum=args.vasp_vacuum, vasp_cutoff=args.vasp_cutoff,
             vasp_setups=args.vasp_setups,
             gpaw_vacuum=args.gpaw_vacuum, gpaw_grid_spacing=args.gpaw_grid_spacing,
+            dftb_slako_dir=args.dftb_slako_dir,
+            dftb_max_angular_momentum=dict(angular) if angular is not None else None,
         )
         result = run_single_point(read_geometry(args.geometry), args.output, config)
     except (ValueError, OSError, RuntimeError, CalculatorError, CalledProcessError) as exc:

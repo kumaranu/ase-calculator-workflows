@@ -9,7 +9,7 @@ import sys
 from ase import Atoms
 from ase.calculators.calculator import CalculationFailed
 from ase.constraints import FixAtoms
-from ase.io import write
+from ase.io import read, write
 from ase.units import Hartree
 import pytest
 
@@ -236,6 +236,35 @@ if mode != "missing-termination":
     print(" PROGRAM ENDED AT 2026-01-01")
 """
 
+FAKE_DFTB = """\
+import json
+import os
+from pathlib import Path
+import sys
+
+mode = os.environ.get("FAKE_DFTB_MODE", "")
+Path("arguments.json").write_text(json.dumps({
+    "args": sys.argv[1:],
+    "threads": [os.environ.get(name) for name in
+                ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
+}))
+if mode == "failure":
+    sys.exit(7)
+if mode != "missing-version":
+    print("|  DFTB+ release 26.1")
+if mode != "missing-detail":
+    detail = "SCC is NOT converged" if mode == "unconverged" else (
+        "" if mode == "missing-convergence" else "SCC converged")
+    Path("detailed.out").write_text(detail + "\\n")
+energy = "NaN" if mode == "nan" else "invalid" if mode == "invalid" else "-1.1000000123"
+if mode != "missing-energy":
+    print(f"Total Energy: {energy} H -29.93 eV")
+if mode == "duplicate-energy":
+    print(f"Total Energy: {energy} H -29.93 eV")
+if mode != "missing-completion":
+    print("DFTB+ running times")
+"""
+
 FAKE_VASP = """\
 import json
 import os
@@ -337,6 +366,23 @@ def fake_cp2k(tmp_path):
     path.write_text(f"#!{sys.executable}\n" + FAKE_CP2K)
     path.chmod(0o755)
     return str(path)
+
+
+@pytest.fixture
+def fake_dftb(tmp_path):
+    path = tmp_path / "fake dftb+"
+    path.write_text(f"#!{sys.executable}\n" + FAKE_DFTB)
+    path.chmod(0o755)
+    return str(path)
+
+
+@pytest.fixture
+def fake_slakos(tmp_path):
+    directory = tmp_path / "parameter set"
+    directory.mkdir()
+    for pair in ("H-H", "H-O", "O-H", "O-O"):
+        (directory / f"{pair}.skf").write_text(f"fake {pair} parameters")
+    return str(directory)
 
 
 @pytest.fixture
@@ -551,6 +597,118 @@ def cp2k_config(program, **overrides):
                   cp2k_cutoff=400.0, cp2k_potential="GTH-PBE")
     values.update(overrides)
     return config("cp2k", program, **values)
+
+
+def dftb_config(program, directory, angular, **overrides):
+    values = dict(method="SCC-DFTB", basis="slater-koster", dftb_slako_dir=directory,
+                  dftb_max_angular_momentum=angular)
+    values.update(overrides)
+    return config("dftb", program, **values)
+
+
+@pytest.mark.parametrize("charge", [0, 2])
+def test_dftb_single_point(tmp_path, water, fake_dftb, fake_slakos, monkeypatch, charge):
+    water.positions += [5.0, -3.0, 2.0]
+    original = water.positions.copy()
+    water.set_initial_magnetic_moments([2, -1, -1])
+    monkeypatch.setenv("OMP_NUM_THREADS", "97")
+    result = run_single_point(
+        water, tmp_path / "run with spaces",
+        dftb_config(fake_dftb, fake_slakos, {"O": "p", "H": "s"}, charge=charge),
+    )
+    content = (result.output_dir / "dftb_in.hsd").read_text()
+    assert "Scc = Yes" in content and f"Charge = {charge}" in content
+    assert 'H = "s"' in content and 'O = "p"' in content
+    assert "SccTolerance = 1.0e-8" in content and "MaxSccIterations = 200" in content
+    assert sorted(path.name for path in (result.output_dir / "slakos").iterdir()) == [
+        "H-H.skf", "H-O.skf", "O-H.skf", "O-O.skf",
+    ]
+    recorded = read(result.output_dir / "geometry.gen")
+    assert recorded.positions == pytest.approx(original)
+    assert not recorded.pbc.any()
+    assert json.loads((result.output_dir / "arguments.json").read_text()) == {
+        "args": [], "threads": ["2"] * 3,
+    }
+    assert os.environ["OMP_NUM_THREADS"] == "97"
+    assert result.energy_ev == pytest.approx(-1.1000000123 * Hartree)
+    metadata = json.loads(result.metadata.read_text())
+    assert metadata["dftb_version"] == "26.1"
+    assert water.positions == pytest.approx(original)
+    assert water.get_initial_magnetic_moments().tolist() == [2, -1, -1]
+    assert water.calc is None
+
+
+@pytest.mark.parametrize("mode,message", [
+    ("failure", "failed"), ("missing-version", "version"), ("unconverged", "convergence"),
+    ("missing-convergence", "convergence"), ("missing-detail", "detailed output"),
+    ("missing-energy", "total energy"), ("duplicate-energy", "one total energy"),
+    ("invalid", "invalid energy"), ("nan", "finite energy"), ("missing-completion", "completion"),
+])
+def test_dftb_failures_are_reported(tmp_path, molecule, fake_dftb, fake_slakos, monkeypatch, mode, message):
+    monkeypatch.setenv("FAKE_DFTB_MODE", mode)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match=message):
+        run_single_point(molecule, output, dftb_config(fake_dftb, fake_slakos, {"H": "s"}))
+    assert not (output / "metadata.json").exists()
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "DFTB3"}, {"basis": "none"}, {"multiplicity": 3},
+    {"dftb_slako_dir": None}, {"dftb_slako_dir": "/missing"},
+    {"dftb_max_angular_momentum": None}, {"dftb_max_angular_momentum": {}},
+    {"dftb_max_angular_momentum": {"H": "P"}}, {"dftb_max_angular_momentum": {"H": "s", "O": "p"}},
+])
+def test_dftb_invalid_settings_are_rejected(tmp_path, molecule, fake_dftb, fake_slakos, overrides):
+    output = tmp_path / "run"
+    with pytest.raises(ValueError):
+        run_single_point(molecule, output, dftb_config(fake_dftb, fake_slakos, {"H": "s"}, **overrides))
+    assert not output.exists()
+
+
+def test_dftb_missing_pair_is_rejected(tmp_path, water, fake_dftb, fake_slakos):
+    (Path(fake_slakos) / "O-H.skf").unlink()
+    with pytest.raises(ValueError, match="O-H.skf"):
+        run_single_point(water, tmp_path / "run", dftb_config(fake_dftb, fake_slakos, {"H": "s", "O": "p"}))
+    assert not (tmp_path / "run").exists()
+
+
+def test_dftb_options_are_rejected_for_other_engines(tmp_path, molecule):
+    with pytest.raises(ValueError, match="DFTB\\+-specific"):
+        run_single_point(molecule, tmp_path / "run", config("orca", sys.executable, dftb_slako_dir="test"))
+
+
+def test_dftb_cli(tmp_path, fake_dftb, fake_slakos, capsys):
+    xyz = tmp_path / "h2.xyz"
+    xyz.write_text("2\nhydrogen\nH 0 0 0\nH 0 0 0.74\n")
+    args = ["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+            "--engine", "dftb", "--executable", fake_dftb, "--method", "SCC-DFTB",
+            "--basis", "slater-koster", "--charge", "0", "--multiplicity", "1",
+            "--dftb-slako-dir", fake_slakos, "--dftb-angular-momentum", "H", "s"]
+    assert main(args) == 0
+    assert "Energy:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("symbols,positions,charge,angular", [
+    ("H2", [[0, 0, 0], [0, 0, 0.74]], 0, {"H": "s"}),
+    ("OH2", [[0, 0, 0], [0, 0.76, 0.59], [0, -0.76, 0.59]], 0, {"H": "s", "O": "p"}),
+    ("H3", [[0, 0, 0], [0.87, 0, 0], [0.435, 0.753, 0]], 1, {"H": "s"}),
+])
+def test_installed_dftb(tmp_path, symbols, positions, charge, angular):
+    program = os.environ.get("ASE_WORKFLOWS_DFTB_EXECUTABLE")
+    directory = os.environ.get("ASE_WORKFLOWS_DFTB_SLAKO_DIR")
+    if not program or not directory:
+        pytest.skip("Set ASE_WORKFLOWS_DFTB_EXECUTABLE and ASE_WORKFLOWS_DFTB_SLAKO_DIR")
+    result = run_single_point(
+        Atoms(symbols, positions=positions), tmp_path / "run with spaces",
+        dftb_config(program, directory, angular, charge=charge, nprocs=1),
+    )
+    detail = (result.output_dir / "detailed.out").read_text()
+    energy = re.search(r"(?m)^\s*Total energy:\s*(\S+)\s+H\b", detail)
+    total_charge = re.search(r"(?m)^\s*Total charge:\s*(\S+)", detail)
+    assert energy is not None and total_charge is not None
+    assert result.energy_ev / Hartree == pytest.approx(float(energy.group(1)), abs=1e-8)
+    assert float(total_charge.group(1)) == pytest.approx(charge, abs=1e-6)
+    assert json.loads(result.metadata.read_text())["dftb_version"]
 
 
 @pytest.mark.parametrize("charge,multiplicity,uks", [(0, 1, ".FALSE."), (1, 2, ".TRUE.")])
@@ -1339,9 +1497,12 @@ def test_installed_nwchem_dft_reference(tmp_path, method, charge, multiplicity, 
     ("vasp", {"method": "PBE", "basis": "plane-wave", "vasp_vacuum": 6,
               "vasp_cutoff": 400, "vasp_setups": "minimal"}),
     ("gpaw", {"method": "PBE", "basis": "grid", "gpaw_vacuum": 6, "gpaw_grid_spacing": 0.2}),
+    ("dftb", {"method": "SCC-DFTB", "basis": "slater-koster"}),
 ])
 @pytest.mark.parametrize("geometry_problem", ["empty", "nonfinite", "periodic", "constrained"])
-def test_all_engines_reject_invalid_geometry_before_creating_output(tmp_path, engine, overrides, geometry_problem):
+def test_all_engines_reject_invalid_geometry_before_creating_output(
+    tmp_path, engine, overrides, geometry_problem, fake_slakos,
+):
     atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
     if geometry_problem == "empty":
         atoms = Atoms()
@@ -1351,6 +1512,11 @@ def test_all_engines_reject_invalid_geometry_before_creating_output(tmp_path, en
         atoms.pbc = True
     else:
         atoms.set_constraint(FixAtoms(indices=[0]))
+    if engine == "dftb":
+        overrides = {**overrides, "dftb_slako_dir": fake_slakos,
+                     "dftb_max_angular_momentum": {
+                         symbol: "s" for symbol in set(atoms.get_chemical_symbols())
+                     }}
     output = tmp_path / "run"
     with pytest.raises(ValueError):
         run_single_point(atoms, output, config(engine, sys.executable, **overrides))
