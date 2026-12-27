@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 from typing import TypedDict
+from uuid import uuid4
 from xml.etree import ElementTree
 
 import numpy as np
@@ -27,6 +28,11 @@ from ase.units import Hartree, Rydberg
 
 
 _XTB_METHODS = {"gfn0-xtb": 0, "gfn1-xtb": 1, "gfn2-xtb": 2}
+_GAMESS_BASES = {
+    "sto-3g": {"gbasis": "STO", "ngauss": 3},
+    "3-21g": {"gbasis": "N21", "ngauss": 3},
+    "6-31g": {"gbasis": "N31", "ngauss": 6},
+}
 
 
 @dataclass(frozen=True)
@@ -93,8 +99,8 @@ def _validate_positive_setting(config: SinglePointConfig, name: str) -> None:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole"):
-        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, or turbomole.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us"):
+        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, or gamess_us.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -104,6 +110,13 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             raise ValueError(f"{name} must be an integer.")
     if config.multiplicity < 1 or config.nprocs < 1:
         raise ValueError("Multiplicity and nprocs must be positive.")
+    if config.engine == "gamess_us":
+        if config.nprocs != 1:
+            raise ValueError("GAMESS-US currently supports only nprocs=1.")
+        if config.method.upper() not in ("HF", "PBE", "B3LYP"):
+            raise ValueError("GAMESS-US method must be HF, PBE, or B3LYP.")
+        if config.basis.lower() not in _GAMESS_BASES:
+            raise ValueError("GAMESS-US basis must be STO-3G, 3-21G, or 6-31G.")
     if config.engine == "turbomole":
         if config.nprocs != 1:
             raise ValueError("Turbomole currently supports only nprocs=1.")
@@ -310,6 +323,54 @@ def _settings(config: SinglePointConfig) -> dict:
         for name in ("lammps_epsilon", "lammps_sigma", "lammps_cutoff"):
             del settings[name]
     return settings
+
+
+def _run_gamess_us(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
+    reference = "RHF" if config.multiplicity == 1 else "UHF"
+    method = config.method.upper()
+    contrl = {
+        "runtyp": "energy", "scftyp": reference, "icharg": config.charge,
+        "mult": config.multiplicity, "units": "angs",
+    }
+    if method != "HF":
+        contrl["dfttyp"] = method
+    job = f"gamess_{uuid4().hex[:16]}"
+    input_path = output / f"{job}.inp"
+    write(input_path, atoms, format="gamess-us-in", contrl=contrl,
+          basis=_GAMESS_BASES[config.basis.lower()])
+    write(output / "geometry.xyz", atoms, format="xyz")
+    log_path = output / "gamess.log"
+    env = os.environ.copy()
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        env[name] = "1"
+    with log_path.open("w") as log:
+        try:
+            subprocess.run(
+                [str(executable), input_path.name], cwd=output, env=env,
+                stdout=log, stderr=subprocess.STDOUT, check=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"GAMESS-US launcher failed; inspect {log_path}") from exc
+    text = log_path.read_text(errors="replace")
+    if "EXECUTION OF GAMESS TERMINATED NORMALLY" not in text:
+        raise RuntimeError(f"GAMESS-US did not report normal termination; inspect {log_path}")
+    energy_label = reference if method == "HF" else f"{reference[0]}-{method}"
+    energies = re.findall(
+        rf"(?m)^\s*FINAL {re.escape(energy_label)} ENERGY IS\s+(\S+)\s+AFTER\s+\d+\s+ITERATIONS\b", text,
+    )
+    if (len(energies) != 1 or "DENSITY CONVERGED" not in text
+            or re.search(r"SCF (?:IS UNCONVERGED|(?:HAS NOT|DID NOT) CONVERGE)", text, re.I)):
+        raise RuntimeError(f"GAMESS-US did not report one converged {energy_label} energy; inspect {log_path}")
+    try:
+        energy = float(energies[0].replace("D", "E").replace("d", "e"))
+    except ValueError as exc:
+        raise RuntimeError(f"GAMESS-US reported an invalid energy; inspect {log_path}") from exc
+    if not math.isfinite(energy):
+        raise RuntimeError(f"GAMESS-US did not return a finite energy; inspect {log_path}")
+    versions = set(re.findall(r"(?m)^\s*\*\s*GAMESS VERSION\s*=\s*(.*?)\s*\*\s*$", text))
+    if len(versions) != 1 or not next(iter(versions)):
+        raise RuntimeError(f"GAMESS-US did not report one version; inspect {log_path}")
+    return energy * Hartree, versions.pop()
 
 
 def _run_turbomole(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> float:
@@ -819,8 +880,12 @@ def run_single_point(
     dftb_version = None
     qchem_version = None
     lammps_version = None
+    gamess_version = None
     vasp_result = None
-    if config.engine == "turbomole":
+    if config.engine == "gamess_us":
+        energy, gamess_version = _run_gamess_us(work, output, config, executable)
+        log = output / "gamess.log"
+    elif config.engine == "turbomole":
         energy = _run_turbomole(work, output, config, executable)
         log = output / "dscf.log"
     elif config.engine == "lammps":
@@ -903,7 +968,7 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole"):
+    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us"):
         write(output / "geometry.xyz", atoms, format="xyz")
     metadata = output / "metadata.json"
     metadata_data = {
@@ -926,6 +991,8 @@ def run_single_point(
         metadata_data["qchem_version"] = qchem_version
     if lammps_version is not None:
         metadata_data["lammps_version"] = lammps_version
+    if gamess_version is not None:
+        metadata_data["gamess_us_version"] = gamess_version
     if vasp_result is not None:
         metadata_data["vasp_version"] = vasp_result["vasp_version"]
         metadata_data["vasp_pseudopotentials"] = vasp_result["pseudopotentials"]

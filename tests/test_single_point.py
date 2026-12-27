@@ -473,6 +473,117 @@ def fake_qchem(tmp_path):
 
 
 @pytest.fixture
+def fake_gamess_us(tmp_path):
+    path = tmp_path / "fake rungms"
+    script = """\
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+mode = os.environ.get("FAKE_GAMESS_MODE", "")
+input_file = Path(sys.argv[1])
+text = input_file.read_text()
+reference = re.search(r"SCFTYP=(\\w+)", text).group(1)
+method = re.search(r"DFTTYP=(\\w+)", text)
+label = reference if method is None else reference[0] + "-" + method.group(1)
+Path("arguments.json").write_text(json.dumps({
+    "args": sys.argv[1:],
+    "threads": [os.environ.get(name) for name in
+                ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
+}))
+if mode == "failure":
+    sys.exit(7)
+if mode != "missing-version":
+    print("          *         GAMESS VERSION = 02 AUG 2018 (R2)         *")
+if mode == "unconverged":
+    print(" SCF IS UNCONVERGED, TOO MANY ITERATIONS")
+if mode != "missing-convergence":
+    print("          DENSITY CONVERGED")
+energy = "nan" if mode == "nan" else "invalid" if mode == "invalid" else "-1.1000000123D+00"
+if mode == "wrong-reference":
+    label = "ROHF"
+if mode != "missing-energy":
+    print(f" FINAL {label} ENERGY IS {energy} AFTER 10 ITERATIONS")
+if mode == "duplicate-energy":
+    print(f" FINAL {label} ENERGY IS {energy} AFTER 10 ITERATIONS")
+if mode != "missing-termination":
+    print(" EXECUTION OF GAMESS TERMINATED NORMALLY")
+"""
+    path.write_text(f"#!{sys.executable}\n" + script)
+    path.chmod(0o755)
+    return str(path)
+
+
+@pytest.mark.parametrize("method,basis,charge,multiplicity,gbasis,ngauss", [
+    ("HF", "STO-3G", 0, 1, "STO", 3),
+    ("PBE", "3-21G", 1, 2, "N21", 3),
+    ("B3LYP", "6-31G", 0, 1, "N31", 6),
+    ("B3LYP", "6-31G", 1, 2, "N31", 6),
+])
+def test_gamess_us_single_point(tmp_path, molecule, fake_gamess_us, method, basis,
+                                charge, multiplicity, gbasis, ngauss):
+    result = run_single_point(
+        molecule, tmp_path / "run with spaces",
+        config("gamess_us", fake_gamess_us, method=method, basis=basis,
+               charge=charge, multiplicity=multiplicity, nprocs=1),
+    )
+    args = json.loads((result.output_dir / "arguments.json").read_text())
+    assert args["threads"] == ["1"] * 3
+    assert len(args["args"]) == 1
+    assert re.fullmatch(r"gamess_[a-f0-9]{16}\.inp", args["args"][0])
+    content = (result.output_dir / args["args"][0]).read_text()
+    assert f"SCFTYP={'RHF' if multiplicity == 1 else 'UHF'}" in content
+    assert f"ICHARG={charge}" in content and f"MULT={multiplicity}" in content
+    assert "RUNTYP=ENERGY" in content and "UNITS=ANGS" in content
+    assert f"GBASIS={gbasis}" in content and f"NGAUSS={ngauss}" in content
+    assert ("DFTTYP=" in content) == (method != "HF")
+    if method != "HF":
+        assert f"DFTTYP={method}" in content
+    assert result.energy_ev == pytest.approx(-1.1000000123 * Hartree)
+    metadata = json.loads(result.metadata.read_text())
+    assert metadata["gamess_us_version"] == "02 AUG 2018 (R2)"
+    assert metadata["settings"]["engine"] == "gamess_us"
+    assert molecule.calc is None
+
+
+@pytest.mark.parametrize("mode,message", [
+    ("failure", "launcher failed"), ("missing-termination", "normal termination"),
+    ("unconverged", "converged"), ("missing-convergence", "converged"),
+    ("missing-energy", "converged"), ("duplicate-energy", "converged"),
+    ("wrong-reference", "converged"), ("invalid", "invalid energy"),
+    ("nan", "finite energy"), ("missing-version", "version"),
+])
+def test_gamess_us_failure(tmp_path, molecule, fake_gamess_us, monkeypatch, mode, message):
+    monkeypatch.setenv("FAKE_GAMESS_MODE", mode)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match=message):
+        run_single_point(molecule, output, config("gamess_us", fake_gamess_us, nprocs=1))
+    assert not (output / "metadata.json").exists()
+
+
+@pytest.mark.parametrize("overrides", [
+    {"nprocs": 2}, {"nprocs": 1, "method": "MP2"},
+    {"nprocs": 1, "basis": "def2-SVP"},
+])
+def test_gamess_us_invalid_settings(tmp_path, molecule, fake_gamess_us, overrides):
+    with pytest.raises(ValueError):
+        run_single_point(molecule, tmp_path / "run", config("gamess_us", fake_gamess_us, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+def test_gamess_us_cli(tmp_path, molecule, fake_gamess_us, capsys):
+    xyz = tmp_path / "h2.xyz"
+    write(xyz, molecule)
+    assert main(["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+                 "--engine", "gamess_us", "--executable", fake_gamess_us,
+                 "--method", "HF", "--basis", "STO-3G",
+                 "--charge", "0", "--multiplicity", "1"]) == 0
+    assert "Energy:" in capsys.readouterr().out
+
+
+@pytest.fixture
 def fake_lammps(tmp_path):
     path = tmp_path / "fake lammps"
     path.write_text(f"#!{sys.executable}\n" + FAKE_LAMMPS)
@@ -2028,6 +2139,7 @@ def test_nwchem_cli(tmp_path, capsys):
     ("pyscf", "ASE_WORKFLOWS_PYSCF_PYTHON"),
     ("qchem", "ASE_WORKFLOWS_QCHEM_EXECUTABLE"),
     ("turbomole", "ASE_WORKFLOWS_TURBOMOLE_DEFINE"),
+    ("gamess_us", "ASE_WORKFLOWS_GAMESS_US_EXECUTABLE"),
 ])
 @pytest.mark.parametrize("symbols,positions,charge,multiplicity,energy_hartree", [
     ("H2", [[0, 0, 0], [0, 0, 0.74]], 0, 1, -1.1167593),
