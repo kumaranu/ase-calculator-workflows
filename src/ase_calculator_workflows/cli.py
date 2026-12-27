@@ -12,11 +12,11 @@ from .single_point import SinglePointConfig, read_geometry, run_single_point
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run an isolated-system Gaussian or ORCA single-point calculation.")
+    parser = argparse.ArgumentParser(description="Run an isolated-system single-point calculation.")
     parser.add_argument("--geometry", required=True, help="Single geometry in an ASE-supported format")
     parser.add_argument("--output", required=True, help="New output directory")
-    parser.add_argument("--engine", required=True, choices=("gaussian", "orca"))
-    parser.add_argument("--executable", required=True, help="Executable path or name on PATH")
+    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "psi4"))
+    parser.add_argument("--executable", required=True, help="Engine executable, or Python interpreter for Psi4")
     parser.add_argument("--method", required=True, help="Engine-specific method, e.g. B3LYP")
     parser.add_argument("--basis", required=True, help="Engine-specific basis, e.g. def2-SVP")
     parser.add_argument("--charge", required=True, type=int)

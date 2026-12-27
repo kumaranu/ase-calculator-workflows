@@ -1,4 +1,6 @@
 import json
+import os
+from pathlib import Path
 import subprocess
 import sys
 
@@ -34,6 +36,43 @@ ORCA_OUTPUT = """\
  ORCA TERMINATED NORMALLY
 """
 
+FAKE_PSI4 = """\
+import json
+import os
+
+__version__ = "test-version"
+settings = {}
+
+class core:
+    @staticmethod
+    def set_output_file(path, append):
+        settings["output"] = path
+        open(path, "w").close()
+
+    @staticmethod
+    def print_out(text):
+        with open(settings["output"], "a") as out:
+            out.write(text)
+
+def set_num_threads(count):
+    settings["threads"] = count
+
+def set_options(options):
+    settings.update(options)
+
+def geometry(text):
+    return text
+
+def energy(method, molecule):
+    if os.environ.get("FAKE_PSI4_FAIL"):
+        raise RuntimeError("simulated Psi4 failure")
+    with open(settings["output"], "a") as out:
+        out.write(json.dumps({"method": method, "geometry": molecule,
+                              "threads": settings["threads"],
+                              "reference": settings["reference"]}) + "\\n")
+    return float(os.environ.get("FAKE_PSI4_ENERGY", "-1.1"))
+"""
+
 
 @pytest.fixture
 def molecule():
@@ -52,6 +91,83 @@ def config(engine_name, program, **overrides):
                   charge=0, multiplicity=1, nprocs=2)
     values.update(overrides)
     return SinglePointConfig(**values)
+
+
+@pytest.fixture
+def fake_psi4(tmp_path, monkeypatch):
+    (tmp_path / "psi4.py").write_text(FAKE_PSI4)
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path), prepend=os.pathsep)
+
+
+@pytest.mark.parametrize("symbols,charge,multiplicity,reference", [
+    ("H2", 0, 1, "rhf"),
+    ("H", 0, 2, "uhf"),
+    ("He", 1, 2, "uhf"),
+])
+def test_psi4_adapter_in_separate_process(
+    tmp_path, fake_psi4, symbols, charge, multiplicity, reference
+):
+    atoms = Atoms(symbols)
+    atoms.positions = [[0, 0, index * 0.74] for index in range(len(atoms))]
+    atoms.set_initial_magnetic_moments([1] * len(atoms))
+    result = run_single_point(
+        atoms, tmp_path / "run with spaces",
+        config("psi4", sys.executable, charge=charge, multiplicity=multiplicity)
+    )
+    recorded = json.loads((result.output_dir / "calculation.dat").read_text().splitlines()[0])
+    metadata = json.loads(result.metadata.read_text())
+    assert recorded["method"] == "HF/STO-3G"
+    assert recorded["threads"] == 2
+    assert recorded["reference"] == reference
+    assert f"{charge} {multiplicity}" in recorded["geometry"]
+    assert result.energy_ev == pytest.approx(-1.1 * Hartree)
+    assert metadata["psi4_version"] == "test-version"
+    assert metadata["resolved_executable"] == str(Path(sys.executable).absolute())
+    assert metadata["ase_version"]
+    assert atoms.calc is None
+
+
+@pytest.mark.parametrize("variable,value,message", [
+    ("FAKE_PSI4_FAIL", "1", "simulated Psi4 failure"),
+    ("FAKE_PSI4_ENERGY", "nan", "finite energy"),
+])
+def test_psi4_worker_failure_is_reported(tmp_path, molecule, fake_psi4, monkeypatch,
+                                         variable, value, message):
+    monkeypatch.setenv(variable, value)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="Psi4 worker failed"):
+        run_single_point(molecule, output, config("psi4", sys.executable))
+    assert message in (output / "psi4-worker.log").read_text()
+    assert not (output / "metadata.json").exists()
+
+
+def test_psi4_cli(tmp_path, fake_psi4, capsys):
+    xyz = tmp_path / "h2.xyz"
+    xyz.write_text("2\nhydrogen\nH 0 0 0\nH 0 0 0.74\n")
+    args = ["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+            "--engine", "psi4", "--executable", sys.executable, "--method", "HF",
+            "--basis", "STO-3G", "--charge", "0", "--multiplicity", "1"]
+    assert main(args) == 0
+    assert "Energy:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("symbols,multiplicity,reference,energy_hartree", [
+    ("H2", 1, "RHF Reference", -1.11678),
+    ("H", 2, "UHF Reference", -0.46658),
+])
+def test_installed_psi4(tmp_path, symbols, multiplicity, reference, energy_hartree):
+    python = os.environ.get("ASE_WORKFLOWS_PSI4_PYTHON")
+    if not python:
+        pytest.skip("Set ASE_WORKFLOWS_PSI4_PYTHON to a Python with ASE and Psi4")
+    atoms = Atoms(symbols)
+    atoms.positions = [[0, 0, index * 0.74] for index in range(len(atoms))]
+    result = run_single_point(
+        atoms, tmp_path / "run", config("psi4", python, multiplicity=multiplicity, nprocs=1)
+    )
+    assert result.energy_ev / Hartree == pytest.approx(energy_hartree, abs=5e-5)
+    log = (result.output_dir / "calculation.dat").read_text()
+    assert reference in log
+    assert f"Multiplicity = {multiplicity}" in log
 
 
 @pytest.mark.parametrize("engine,output,input_file", [

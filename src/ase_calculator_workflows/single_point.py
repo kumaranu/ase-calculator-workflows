@@ -1,4 +1,4 @@
-"""Run single-point calculations through ASE's Gaussian and ORCA adapters."""
+"""Run single-point calculations through ASE calculator adapters."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import subprocess
+from typing import TypedDict
 
 import numpy as np
 from ase import Atoms
@@ -36,6 +38,12 @@ class SinglePointResult:
     metadata: Path
 
 
+class _Psi4Result(TypedDict):
+    energy_ev: float
+    ase_version: str
+    psi4_version: str
+
+
 def read_geometry(path: str | Path) -> Atoms:
     """Read exactly one geometry in an ASE-supported format."""
     images = read(str(path), index=":")
@@ -45,8 +53,8 @@ def read_geometry(path: str | Path) -> Atoms:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca"):
-        raise ValueError("Engine must be 'gaussian' or 'orca'.")
+    if config.engine not in ("gaussian", "orca", "psi4"):
+        raise ValueError("Engine must be 'gaussian', 'orca', or 'psi4'.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -69,7 +77,30 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
     executable = shutil.which(config.executable)
     if executable is None:
         raise FileNotFoundError(f"Executable not found or not executable: {config.executable}")
+    if config.engine == "psi4":
+        return Path(executable).absolute()
     return Path(executable).resolve()
+
+
+def _run_psi4(
+    atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path
+) -> _Psi4Result:
+    write(output / "geometry.xyz", atoms, format="xyz")
+    (output / "psi4-input.json").write_text(json.dumps(asdict(config), indent=2) + "\n")
+    worker = Path(__file__).resolve().with_name("_psi4_worker.py")
+    worker_log = output / "psi4-worker.log"
+    with worker_log.open("w") as log:
+        try:
+            subprocess.run(
+                [str(executable), str(worker), str(output)],
+                cwd=output,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                check=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"Psi4 worker failed; inspect {worker_log}") from exc
+    return json.loads((output / "psi4-result.json").read_text())
 
 
 def run_single_point(
@@ -80,43 +111,53 @@ def run_single_point(
     output = Path(output_dir).resolve()
     output.mkdir(parents=True, exist_ok=False)
     work = atoms.copy()
-    if config.engine == "gaussian":
-        calc = Gaussian(
-            label="calculation",
-            directory=str(output),
-            command=f"{shlex.quote(str(executable))} < calculation.com > calculation.log",
-            method=config.method,
-            basis=config.basis,
-            charge=config.charge,
-            mult=config.multiplicity,
-            nprocshared=config.nprocs,
-        )
-        log = output / "calculation.log"
-        termination = "Normal termination of Gaussian"
+    psi4_result = None
+    if config.engine == "psi4":
+        psi4_result = _run_psi4(work, output, config, executable)
+        energy = float(psi4_result["energy_ev"])
+        log = output / "calculation.dat"
     else:
-        calc = ORCA(
-            profile=OrcaProfile(command=shlex.quote(str(executable))),
-            directory=output,
-            charge=config.charge,
-            mult=config.multiplicity,
-            orcasimpleinput=f"{config.method} {config.basis}",
-            orcablocks=f"%pal nprocs {config.nprocs} end",
-        )
-        log = output / "orca.out"
-        termination = "ORCA TERMINATED NORMALLY"
-    work.calc = calc
-    energy = float(work.get_potential_energy())
-    log_text = log.read_text(errors="replace")
-    if termination not in log_text:
-        raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
+        if config.engine == "gaussian":
+            calc = Gaussian(
+                label="calculation",
+                directory=str(output),
+                command=f"{shlex.quote(str(executable))} < calculation.com > calculation.log",
+                method=config.method,
+                basis=config.basis,
+                charge=config.charge,
+                mult=config.multiplicity,
+                nprocshared=config.nprocs,
+            )
+            log = output / "calculation.log"
+            termination = "Normal termination of Gaussian"
+        else:
+            calc = ORCA(
+                profile=OrcaProfile(command=shlex.quote(str(executable))),
+                directory=output,
+                charge=config.charge,
+                mult=config.multiplicity,
+                orcasimpleinput=f"{config.method} {config.basis}",
+                orcablocks=f"%pal nprocs {config.nprocs} end",
+            )
+            log = output / "orca.out"
+            termination = "ORCA TERMINATED NORMALLY"
+        work.calc = calc
+        energy = float(work.get_potential_energy())
+        log_text = log.read_text(errors="replace")
+        if termination not in log_text:
+            raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    write(output / "geometry.xyz", atoms, format="xyz")
+    if psi4_result is None:
+        write(output / "geometry.xyz", atoms, format="xyz")
     metadata = output / "metadata.json"
-    metadata.write_text(json.dumps({
+    metadata_data = {
         "energy_ev": energy,
         "settings": asdict(config),
         "resolved_executable": str(executable),
-        "ase_version": version("ase"),
-    }, indent=2, allow_nan=False) + "\n")
+        "ase_version": psi4_result["ase_version"] if psi4_result is not None else version("ase"),
+    }
+    if psi4_result is not None:
+        metadata_data["psi4_version"] = psi4_result["psi4_version"]
+    metadata.write_text(json.dumps(metadata_data, indent=2, allow_nan=False) + "\n")
     return SinglePointResult(energy, output, metadata)

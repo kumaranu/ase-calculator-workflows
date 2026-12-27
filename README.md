@@ -1,9 +1,9 @@
 # ASE Calculator Workflows
 
 A standalone Python API and CLI for isolated-molecule **single-point energies**
-using ASE's Gaussian and ORCA interfaces. This is separate from the docking
-website and can be integrated later. Additional calculators and workflows are
-not yet implemented.
+using ASE's Gaussian, ORCA, and Psi4 interfaces. This is separate from the
+docking website and can be integrated later. Other calculators and workflows
+are not yet implemented.
 
 **Research use only; not scientifically validated.** These calculations do
 not optimize structures or compute binding energies, free energies, or
@@ -21,12 +21,16 @@ python -m pip install -e '.[test]'
 python -m pytest
 ```
 
-Install and configure Gaussian or ORCA separately, including any required
-licenses, environment variables, runtime libraries, and scratch space. Neither
-engine is included. Supply the executable path or an executable name on PATH;
-the examples assume the engines are already configured.
-The tests exercise ASE adapters with simulated engine output; they do not
-validate an installed Gaussian or ORCA calculation.
+Install and configure the desired engine separately, including any required
+licenses, environment variables, runtime libraries, and scratch space. No
+engine is included. Gaussian and ORCA require their executable path or name
+on PATH. For Psi4, supply the path to a Python interpreter with both Psi4 and
+ASE installed; this is not the Psi4 command-line executable. Tests normally use
+simulated engines. To also run the small Psi4 integration tests:
+
+```bash
+ASE_WORKFLOWS_PSI4_PYTHON=/path/to/psi4-env/bin/python python -m pytest
+```
 
 ## Command line
 
@@ -38,6 +42,10 @@ ase-single-point --geometry water.xyz --output water-orca \
 ase-single-point --geometry water.xyz --output water-gaussian \
   --engine gaussian --executable /path/to/g16 --method B3LYP --basis 6-31G \
   --charge 0 --multiplicity 1 --nprocs 1
+
+ase-single-point --geometry water.xyz --output water-psi4 \
+  --engine psi4 --executable /path/to/psi4-env/bin/python \
+  --method B3LYP --basis 6-31G --charge 0 --multiplicity 1 --nprocs 1
 ```
 
 Input must have exactly one geometry, explicit atoms including hydrogens, and
@@ -45,12 +53,19 @@ non-periodic finite coordinates. The method and basis must each be a single
 engine-specific token; arbitrary engine input blocks are not supported. Charge
 is the total integer charge and multiplicity is 2S+1. Basic electron-count
 consistency is checked, not the physical state or chemistry.
+Psi4 runs in a separate Python process, with `nprocs` specifying its thread
+count. It uses a restricted reference for singlets and an unrestricted
+reference for higher multiplicities; not every Psi4 method supports both.
+Initial atomic magnetic moments are not used to select the spin state.
 
 The output directory must not already exist. It contains engine input/output
 files, `geometry.xyz`, and `metadata.json` with the settings, ASE version, and
-energy in eV. The engine may create additional files. Metadata is written last;
-failure can leave a partial directory without metadata. Normal termination and
-a finite parsed energy are required, but do not alone establish scientific
+energy in eV. Psi4 also writes its input settings, calculator output, worker
+log, and result, and records the worker's ASE and Psi4 versions in metadata.
+The engine may create additional files. Metadata is written last; failure can
+leave a partial directory without metadata. Gaussian and ORCA must report
+normal termination; Psi4's Python call must return successfully. All engines
+must return a finite energy, but these checks do not establish scientific
 validity or convergence. Check the original engine output.
 
 ## Python API
