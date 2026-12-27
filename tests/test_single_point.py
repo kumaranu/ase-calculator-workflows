@@ -9,8 +9,8 @@ import sys
 from ase import Atoms
 from ase.calculators.calculator import CalculationFailed
 from ase.constraints import FixAtoms
-from ase.io import write
-from ase.units import Hartree
+from ase.io import read, write
+from ase.units import Hartree, Rydberg
 import pytest
 
 from ase_calculator_workflows import SinglePointConfig, read_geometry, run_single_point
@@ -236,6 +236,40 @@ if mode != "missing-termination":
     print(" PROGRAM ENDED AT 2026-01-01")
 """
 
+FAKE_ESPRESSO = """\
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+mode = os.environ.get("FAKE_ESPRESSO_MODE", "")
+Path("arguments.json").write_text(json.dumps({
+    "args": sys.argv[1:],
+    "threads": [os.environ.get(name) for name in
+                ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
+}))
+if mode == "failure":
+    sys.exit(7)
+if mode != "missing-version":
+    print("     Program PWSCF v.7.6 starts")
+if mode == "unconverged":
+    print("     convergence NOT achieved after 100 iterations")
+elif mode != "missing-convergence":
+    print("     convergence has been achieved in 10 iterations")
+input_text = Path("espresso.pwi").read_text()
+if re.search(r"nspin\\s*=\\s*2", input_text):
+    moment = "0.00" if mode == "wrong-spin" else "1.00"
+    print(f"     total magnetization       = {moment} Bohr mag/cell")
+energy = "NaN" if mode == "nan" else "invalid" if mode == "invalid" else "-2.200000000"
+if mode != "missing-energy":
+    print(f"!    total energy              = {energy} Ry")
+if mode == "duplicate-energy":
+    print(f"!    total energy              = {energy} Ry")
+if mode != "missing-termination":
+    print("   JOB DONE.")
+"""
+
 FAKE_VASP = """\
 import json
 import os
@@ -337,6 +371,167 @@ def fake_cp2k(tmp_path):
     path.write_text(f"#!{sys.executable}\n" + FAKE_CP2K)
     path.chmod(0o755)
     return str(path)
+
+
+@pytest.fixture
+def fake_espresso(tmp_path):
+    path = tmp_path / "fake pw.x"
+    path.write_text(f"#!{sys.executable}\n" + FAKE_ESPRESSO)
+    path.chmod(0o755)
+    return str(path)
+
+
+@pytest.fixture
+def espresso_pseudos(tmp_path):
+    pseudos = {}
+    for symbol, valence in (("H", 1), ("O", 6)):
+        path = tmp_path / f"{symbol}.upf"
+        path.write_text(f'<UPF version="2.0.1"><PP_HEADER element="{symbol}" '
+                        f'z_valence="{valence}" has_so="false"/></UPF>')
+        pseudos[symbol] = str(path)
+    return pseudos
+
+
+def espresso_config(program, pseudos, **overrides):
+    values = dict(method="PBE", basis="plane-wave", espresso_vacuum=6.0,
+                  espresso_ecutwfc=50.0, espresso_ecutrho=400.0,
+                  espresso_pseudopotentials=pseudos)
+    values.update(overrides)
+    return config("espresso", program, **values)
+
+
+@pytest.mark.parametrize("charge,multiplicity", [(0, 1), (1, 2)])
+def test_espresso_single_point(tmp_path, molecule, fake_espresso, espresso_pseudos, charge, multiplicity):
+    molecule.positions += [5.0, -3.0, 2.0]
+    original = molecule.positions.copy()
+    result = run_single_point(
+        molecule, tmp_path / "run with spaces",
+        espresso_config(fake_espresso, {"H": espresso_pseudos["H"]},
+                        charge=charge, multiplicity=multiplicity),
+    )
+    content = (result.output_dir / "espresso.pwi").read_text().lower()
+    assert "ecutwfc" in content and "50.0" in content
+    assert "ecutrho" in content and "400.0" in content
+    assert re.search(r"tot_charge\s*=\s*" + str(charge), content)
+    assert re.search(r"nspin\s*=\s*" + ("2" if multiplicity > 1 else "1"), content)
+    if multiplicity > 1:
+        assert re.search(r"tot_magnetization\s*=\s*1", content)
+    assert "k_points gamma" in content
+    recorded = read(result.output_dir / "espresso.pwi", format="espresso-in")
+    assert recorded.cell.lengths() == pytest.approx([12, 12, 12.74])
+    assert recorded.positions[0] == pytest.approx([6, 6, 6])
+    assert (result.output_dir / "pseudo" / "H.UPF").read_text() == Path(espresso_pseudos["H"]).read_text()
+    assert json.loads((result.output_dir / "arguments.json").read_text()) == {
+        "args": ["-in", "espresso.pwi"], "threads": ["2"] * 3,
+    }
+    assert result.energy_ev == pytest.approx(-2.2 * Rydberg)
+    assert json.loads(result.metadata.read_text())["espresso_version"] == "7.6"
+    assert molecule.positions == pytest.approx(original)
+    assert molecule.calc is None
+
+
+def test_espresso_charged_multielement_input(tmp_path, water, fake_espresso, espresso_pseudos):
+    result = run_single_point(
+        water, tmp_path / "run",
+        espresso_config(fake_espresso, espresso_pseudos, charge=-1, multiplicity=2),
+    )
+    content = (result.output_dir / "espresso.pwi").read_text()
+    assert "H.UPF" in content and "O.UPF" in content
+    assert len(list((result.output_dir / "pseudo").iterdir())) == 2
+    assert read(result.output_dir / "espresso.pwi", format="espresso-in").get_chemical_symbols() == ["O", "H", "H"]
+
+
+@pytest.mark.parametrize("mode,message", [
+    ("failure", "failed"), ("missing-version", "version"), ("unconverged", "convergence"),
+    ("missing-convergence", "convergence"), ("missing-energy", "one total energy"),
+    ("duplicate-energy", "one total energy"), ("invalid", "invalid energy"),
+    ("nan", "finite energy"), ("missing-termination", "normal termination"),
+])
+def test_espresso_failures_are_reported(tmp_path, molecule, fake_espresso, espresso_pseudos, monkeypatch, mode, message):
+    monkeypatch.setenv("FAKE_ESPRESSO_MODE", mode)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match=message):
+        run_single_point(molecule, output, espresso_config(fake_espresso, {"H": espresso_pseudos["H"]}))
+    assert not (output / "metadata.json").exists()
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "HF"}, {"basis": "grid"}, {"espresso_vacuum": None},
+    {"espresso_vacuum": float("inf")}, {"espresso_ecutwfc": 0},
+    {"espresso_ecutrho": float("nan")}, {"espresso_pseudopotentials": {}},
+    {"espresso_pseudopotentials": {"H": "/missing.upf"}},
+])
+def test_espresso_invalid_settings_are_rejected(tmp_path, molecule, fake_espresso, espresso_pseudos, overrides):
+    output = tmp_path / "run"
+    with pytest.raises(ValueError):
+        run_single_point(molecule, output, espresso_config(fake_espresso, {"H": espresso_pseudos["H"]}, **overrides))
+    assert not output.exists()
+
+
+def test_espresso_mismatched_upf_is_rejected(tmp_path, molecule, fake_espresso, espresso_pseudos):
+    with pytest.raises(ValueError, match="Invalid UPF 2"):
+        run_single_point(molecule, tmp_path / "run", espresso_config(fake_espresso, {"H": espresso_pseudos["O"]}))
+
+
+@pytest.mark.parametrize("contents", [
+    "not UPF",
+    '<UPF version="1.0"><PP_HEADER element="H" z_valence="1"/></UPF>',
+    '<UPF version="2.0.1"><PP_HEADER element="H" z_valence="1" has_so="true"/></UPF>',
+    '<UPF version="2.0.1"><PP_HEADER element="H" z_valence="nan"/></UPF>',
+])
+def test_espresso_invalid_upf_is_rejected(tmp_path, molecule, fake_espresso, espresso_pseudos, contents):
+    Path(espresso_pseudos["H"]).write_text(contents)
+    with pytest.raises(ValueError, match="Invalid UPF 2"):
+        run_single_point(molecule, tmp_path / "run", espresso_config(fake_espresso, {"H": espresso_pseudos["H"]}))
+
+
+def test_espresso_rejects_impossible_valence_spin(tmp_path, molecule, fake_espresso, espresso_pseudos):
+    with pytest.raises(ValueError, match="valence electrons"):
+        run_single_point(molecule, tmp_path / "run", espresso_config(
+            fake_espresso, {"H": espresso_pseudos["H"]}, charge=2, multiplicity=1))
+
+
+def test_espresso_rejects_wrong_reported_spin(tmp_path, molecule, fake_espresso, espresso_pseudos, monkeypatch):
+    monkeypatch.setenv("FAKE_ESPRESSO_MODE", "wrong-spin")
+    with pytest.raises(RuntimeError, match="spin projection"):
+        run_single_point(molecule, tmp_path / "run", espresso_config(
+            fake_espresso, {"H": espresso_pseudos["H"]}, charge=1, multiplicity=2))
+
+
+def test_espresso_cli(tmp_path, fake_espresso, espresso_pseudos, capsys):
+    xyz = tmp_path / "h2.xyz"
+    xyz.write_text("2\nhydrogen\nH 0 0 0\nH 0 0 0.74\n")
+    args = ["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+            "--engine", "espresso", "--executable", fake_espresso, "--method", "PBE",
+            "--basis", "plane-wave", "--charge", "0", "--multiplicity", "1",
+            "--espresso-vacuum", "6", "--espresso-ecutwfc", "50", "--espresso-ecutrho", "400",
+            "--espresso-pseudopotential", "H", espresso_pseudos["H"]]
+    assert main(args) == 0
+    assert "Energy:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("symbols,positions,charge,multiplicity", [
+    ("H2", [[0, 0, 0], [0, 0, 0.74]], 0, 1),
+    ("H2", [[0, 0, 0], [0, 0, 0.74]], 1, 2),
+    ("OH2", [[0, 0, 0], [0, 0.76, 0.59], [0, -0.76, 0.59]], 0, 1),
+    ("O2", [[0, 0, 0], [0, 0, 1.21]], 0, 3),
+])
+def test_installed_espresso(tmp_path, symbols, positions, charge, multiplicity):
+    program = os.environ.get("ASE_WORKFLOWS_ESPRESSO_EXECUTABLE")
+    directory = os.environ.get("ASE_WORKFLOWS_ESPRESSO_PSEUDOS")
+    if not program or not directory:
+        pytest.skip("Set ASE_WORKFLOWS_ESPRESSO_EXECUTABLE and ASE_WORKFLOWS_ESPRESSO_PSEUDOS")
+    atoms = Atoms(symbols, positions=positions)
+    pseudos = {symbol: str(Path(directory) / f"{symbol}.UPF") for symbol in set(atoms.get_chemical_symbols())}
+    result = run_single_point(
+        atoms, tmp_path / "run with spaces",
+        espresso_config(program, pseudos, espresso_vacuum=4, charge=charge, multiplicity=multiplicity, nprocs=1),
+    )
+    assert math.isfinite(result.energy_ev)
+    assert "convergence has been achieved" in (result.output_dir / "espresso.pwo").read_text()
+    parsed = read(result.output_dir / "espresso.pwo", format="espresso-out")
+    assert result.energy_ev == pytest.approx(parsed.get_potential_energy(), abs=1e-4)
+    assert json.loads(result.metadata.read_text())["espresso_version"]
 
 
 @pytest.fixture
@@ -1339,9 +1534,13 @@ def test_installed_nwchem_dft_reference(tmp_path, method, charge, multiplicity, 
     ("vasp", {"method": "PBE", "basis": "plane-wave", "vasp_vacuum": 6,
               "vasp_cutoff": 400, "vasp_setups": "minimal"}),
     ("gpaw", {"method": "PBE", "basis": "grid", "gpaw_vacuum": 6, "gpaw_grid_spacing": 0.2}),
+    ("espresso", {"method": "PBE", "basis": "plane-wave", "espresso_vacuum": 6,
+                  "espresso_ecutwfc": 50, "espresso_ecutrho": 400}),
 ])
 @pytest.mark.parametrize("geometry_problem", ["empty", "nonfinite", "periodic", "constrained"])
-def test_all_engines_reject_invalid_geometry_before_creating_output(tmp_path, engine, overrides, geometry_problem):
+def test_all_engines_reject_invalid_geometry_before_creating_output(
+    tmp_path, engine, overrides, geometry_problem, espresso_pseudos,
+):
     atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
     if geometry_problem == "empty":
         atoms = Atoms()
@@ -1351,6 +1550,10 @@ def test_all_engines_reject_invalid_geometry_before_creating_output(tmp_path, en
         atoms.pbc = True
     else:
         atoms.set_constraint(FixAtoms(indices=[0]))
+    if engine == "espresso":
+        overrides = {**overrides, "espresso_pseudopotentials": {
+            symbol: espresso_pseudos[symbol] for symbol in set(atoms.get_chemical_symbols())
+        }}
     output = tmp_path / "run"
     with pytest.raises(ValueError):
         run_single_point(atoms, output, config(engine, sys.executable, **overrides))
