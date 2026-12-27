@@ -25,7 +25,7 @@ from ase.calculators.orca import ORCA, OrcaProfile
 from ase.calculators.turbomole.parameters import TurbomoleParameters
 from ase.io import read, write
 from ase.io.aims import write_control
-from ase.units import Bohr, Hartree, Rydberg
+from ase.units import Bohr, Hartree, Rydberg, kcal, mol
 
 
 _XTB_METHODS = {"gfn0-xtb": 0, "gfn1-xtb": 1, "gfn2-xtb": 2}
@@ -106,8 +106,8 @@ def _validate_positive_setting(config: SinglePointConfig, name: str) -> None:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep"):
-        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, or castep.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac"):
+        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, or mopac.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -117,6 +117,13 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             raise ValueError(f"{name} must be an integer.")
     if config.multiplicity < 1 or config.nprocs < 1:
         raise ValueError("Multiplicity and nprocs must be positive.")
+    if config.engine == "mopac":
+        if config.method.upper() not in ("PM7", "PM6", "PM3", "AM1"):
+            raise ValueError("MOPAC method must be PM7, PM6, PM3, or AM1.")
+        if config.basis.lower() != "none":
+            raise ValueError("MOPAC has no separate basis set; use 'none'.")
+        if config.nprocs != 1 or config.multiplicity not in (1, 2):
+            raise ValueError("MOPAC currently supports singlets or doublets with nprocs=1.")
     castep_options = (config.castep_vacuum, config.castep_cutoff)
     if config.engine == "castep":
         if config.method.upper() != "PBE" or config.basis.lower() != "plane-wave":
@@ -420,6 +427,70 @@ def _settings(config: SinglePointConfig) -> dict:
         for name in ("castep_vacuum", "castep_cutoff"):
             del settings[name]
     return settings
+
+
+def _run_mopac(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
+    write(output / "geometry.xyz", atoms, format="xyz")
+    spin = " UHF DOUBLET" if config.multiplicity == 2 else ""
+    coordinates = "\n".join(
+        f"{symbol} " + " ".join(f"{value:.17g} 0" for value in position)
+        for symbol, position in zip(atoms.get_chemical_symbols(), atoms.positions)
+    )
+    (output / "calculation.mop").write_text(
+        f"{config.method.upper()} 1SCF XYZ CHARGE={config.charge}{spin}\n"
+        f"ASE single-point calculation\n\n{coordinates}\n"
+    )
+    log_path = output / "mopac.log"
+    result_path = output / "calculation.out"
+    env = os.environ.copy()
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        env[name] = "1"
+    with log_path.open("w") as log:
+        try:
+            subprocess.run([str(executable), "calculation.mop"], cwd=output, env=env,
+                           stdout=log, stderr=subprocess.STDOUT, check=True)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"MOPAC failed; inspect {log_path} and {result_path}") from exc
+    try:
+        text = result_path.read_text(errors="replace")
+    except OSError as exc:
+        raise RuntimeError(f"MOPAC did not produce output; inspect {log_path}") from exc
+    convergence = list(re.finditer(r"(?m)^\s*SCF FIELD WAS ACHIEVED\s*$", text))
+    termination = list(re.finditer(r"(?m)^\s*\*\s*JOB ENDED NORMALLY\s*\*\s*$", text))
+    energies = list(re.finditer(r"(?m)^\s*FINAL HEAT OF FORMATION\s*=\s*(\S+)\s+KCAL/MOL\b", text))
+    if len(termination) != 1:
+        raise RuntimeError(f"MOPAC did not report normal termination; inspect {result_path}")
+    if len(convergence) != 1:
+        raise RuntimeError(f"MOPAC did not report SCF convergence; inspect {result_path}")
+    if (len(energies) != 1
+            or not convergence[0].end() < energies[0].start() < termination[0].start()):
+        raise RuntimeError(f"MOPAC did not report one final heat of formation; inspect {result_path}")
+    try:
+        energy = float(energies[0].group(1).replace("D", "E").replace("d", "e"))
+    except ValueError as exc:
+        raise RuntimeError(f"MOPAC reported an invalid heat of formation; inspect {result_path}") from exc
+    if not math.isfinite(energy):
+        raise RuntimeError(f"MOPAC did not return a finite heat of formation; inspect {result_path}")
+    versions = re.findall(r"(?m)^\s*\*+\s*MOPAC v(\d+(?:\.\d+)+)\s*\*+\s*$", text)
+    if len(versions) != 1 or int(versions[0].split(".")[0]) < 22:
+        raise RuntimeError(f"MOPAC requires version 22 or newer; inspect {result_path}")
+    methods = re.findall(r"(?m)^\s*(\S+)\s+CALCULATION RESULTS\s*$", text)
+    charges = re.findall(r"(?m)^\s*\*\s*CHARGE ON SYSTEM\s*=\s*([+-]?\d+)\s*$", text)
+    if (methods != [config.method.upper()] or len(charges) != 1
+            or int(charges[0]) != config.charge
+            or "1SCF WAS SPECIFIED, SO BFGS WAS NOT USED" not in text):
+        raise RuntimeError(f"MOPAC did not report the requested calculation; inspect {result_path}")
+    if config.multiplicity == 1:
+        spin_ok = len(re.findall(r"(?m)^\s*RHF CALCULATION, NO\. OF DOUBLY OCCUPIED LEVELS\s*=\s*[1-9]\d*\s*$", text)) == 1
+    else:
+        counts = re.findall(
+            r"(?m)^\s*UHF CALCULATION, NO\. OF ALPHA ELECTRONS\s*=\s*(\d+)\s*\n"
+            r"\s*NO\. OF BETA\s+ELECTRONS\s*=\s*(\d+)\s*$", text,
+        )
+        spin_ok = len(counts) == 1 and int(counts[0][0]) - int(counts[0][1]) == 1
+    if not spin_ok:
+        raise RuntimeError(f"MOPAC did not report the requested spin state; inspect {result_path}")
+    return energy * kcal / mol, versions[0]
 
 
 def _run_castep(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
@@ -1163,8 +1234,12 @@ def run_single_point(
     abinit_version = None
     aims_version = None
     castep_version = None
+    mopac_version = None
     vasp_result = None
-    if config.engine == "castep":
+    if config.engine == "mopac":
+        energy, mopac_version = _run_mopac(work, output, config, executable)
+        log = output / "calculation.out"
+    elif config.engine == "castep":
         energy, castep_version = _run_castep(work, output, config, executable)
         log = output / "calculation.castep"
     elif config.engine == "aims":
@@ -1259,7 +1334,7 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep"):
+    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac"):
         write(output / "geometry.xyz", atoms, format="xyz")
     metadata = output / "metadata.json"
     metadata_data = {
@@ -1290,6 +1365,9 @@ def run_single_point(
         metadata_data["aims_version"] = aims_version
     if castep_version is not None:
         metadata_data["castep_version"] = castep_version
+    if mopac_version is not None:
+        metadata_data["mopac_version"] = mopac_version
+        metadata_data["mopac_energy_quantity"] = "heat_of_formation"
     if vasp_result is not None:
         metadata_data["vasp_version"] = vasp_result["vasp_version"]
         metadata_data["vasp_pseudopotentials"] = vasp_result["pseudopotentials"]
