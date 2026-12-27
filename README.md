@@ -1,8 +1,8 @@
 # ASE Calculator Workflows
 
 A standalone Python API and CLI for isolated-molecule **single-point energies**
-using ASE geometries with Gaussian, ORCA, NWChem, Psi4, PySCF, xTB, CP2K, and
-VASP. This is separate from the docking website and can be integrated later. Other
+using ASE geometries with Gaussian, ORCA, NWChem, Psi4, PySCF, xTB, CP2K,
+VASP, and GPAW. This is separate from the docking website and can be integrated later. Other
 calculators and workflows are not yet implemented.
 
 **Research use only; not scientifically validated.** These calculations do
@@ -25,7 +25,7 @@ Install and configure the desired engine separately, including any required
 licenses, environment variables, runtime libraries, and scratch space. No
 engine is included. Gaussian, ORCA, NWChem, xTB, CP2K, and VASP require their
 executable path or name on PATH. xTB must support `--json`; GFN0-xTB may require its
-parameter directory in `XTBPATH`. For Psi4 or PySCF, supply the path to a
+parameter directory in `XTBPATH`. For Psi4, PySCF, or GPAW, supply the path to a
 Python interpreter with ASE and the chosen engine installed; for Psi4 this
 is not the Psi4 command-line executable. Tests normally use simulated engines.
 GitHub Actions runs these tests on Python 3.10 through 3.14; tests requiring
@@ -35,6 +35,7 @@ To also run the small integration tests:
 ```bash
 ASE_WORKFLOWS_PSI4_PYTHON=/path/to/psi4-env/bin/python python -m pytest
 ASE_WORKFLOWS_PYSCF_PYTHON=/path/to/pyscf-env/bin/python python -m pytest
+ASE_WORKFLOWS_GPAW_PYTHON=/path/to/gpaw-env/bin/python python -m pytest
 ASE_WORKFLOWS_GAUSSIAN_EXECUTABLE=/path/to/g16 python -m pytest
 ASE_WORKFLOWS_ORCA_EXECUTABLE=/path/to/orca python -m pytest
 ASE_WORKFLOWS_NWCHEM_EXECUTABLE=/path/to/nwchem python -m pytest
@@ -84,6 +85,10 @@ ase-single-point --geometry water.xyz --output water-vasp \
   --engine vasp --executable /path/to/vasp_std --method PBE --basis plane-wave \
   --vasp-vacuum 8 --vasp-cutoff 500 --vasp-setups recommended \
   --charge 0 --multiplicity 1 --nprocs 1
+
+ase-single-point --geometry water.xyz --output water-gpaw \
+  --engine gpaw --executable /path/to/gpaw-env/bin/python --method PBE --basis grid \
+  --gpaw-vacuum 8 --gpaw-grid-spacing 0.2 --charge 0 --multiplicity 1 --nprocs 1
 ```
 
 Input must have exactly one geometry, explicit atoms including hydrogens, and
@@ -155,6 +160,20 @@ Other numerical settings use VASP defaults. Use VASP directly for settings
 this workflow does not expose. `nprocs` sets the thread environment for one
 process; MPI is not launched.
 
+GPAW runs in a separate Python process and requires installed PAW datasets
+for every element. It supports PBE in finite-difference mode: specify `grid`
+as the basis, vacuum padding in Angstrom on each side, and approximate grid
+spacing in Angstrom. The molecule is centered in a nonperiodic orthorhombic
+box. Converge both vacuum and grid spacing for the system; examples are not
+universally sufficient. GPAW's energy is relative to the neutral reference
+atoms used to generate the PAW datasets, not an absolute molecular energy.
+Singlets are spin-paired; higher multiplicities fix the spin projection at
+multiplicity minus one, not necessarily a pure total-spin state. Initial atomic
+charges and magnetic moments are ignored. Occupations use zero-width
+Fermi-Dirac, symmetry is disabled, and other settings use GPAW defaults.
+`nprocs` sets the thread environment for one process; MPI is not launched.
+Use GPAW directly for other modes or numerical settings.
+
 The output directory must not already exist. It contains engine input/output
 files, `geometry.xyz`, and `metadata.json` with the settings, ASE version, and
 energy in eV. Psi4 and PySCF also write input settings, calculator output,
@@ -163,6 +182,8 @@ metadata. PySCF also writes an SCF checkpoint. xTB writes `xtb.log` and
 `xtbout.json` and records its version in metadata; its log energy is checked
 against the JSON energy.
 CP2K writes `cp2k.inp` and `cp2k.log` and records its version in metadata.
+GPAW writes input settings, `gpaw.log`, a worker log, and results; metadata
+records the worker's ASE and GPAW versions.
 VASP writes its inputs, `OUTCAR`, `vasprun.xml`, `vasp.out`, and a worker log;
 metadata records its version, valence-electron count, and selected
 pseudopotential paths. Its output includes a `POTCAR` assembled from your
@@ -170,8 +191,8 @@ licensed files; handle and share it according to your VASP license.
 The engine may create additional files. Metadata is written last; failure can
 leave a partial directory without metadata. Gaussian and ORCA must report
 normal termination, as must xTB, CP2K, and VASP; NWChem must report its timing
-marker, and the Psi4 and PySCF Python calls must return successfully. PySCF,
-CP2K, and VASP must also report SCF convergence. All engines must return a
+marker, and the Psi4, PySCF, and GPAW Python calls must return successfully. PySCF,
+CP2K, VASP, and GPAW must also converge their SCF calculations. All engines must return a
 finite energy, but these checks do not establish scientific validity. Check
 the original engine output and convergence.
 
@@ -195,6 +216,9 @@ the common settings.
 For VASP, set `engine="vasp"` and pass `vasp_vacuum` (Angstrom),
 `vasp_cutoff` (eV), and `vasp_setups` (`"minimal"` or `"recommended"`) to
 `SinglePointConfig` in addition to the common settings.
+
+For GPAW, set `engine="gpaw"` and pass `gpaw_vacuum` and
+`gpaw_grid_spacing` (both in Angstrom) to `SinglePointConfig`.
 
 Calculations run local executables with the current user's permissions; only
 use trusted executables and inputs. A web service would need isolated workers,

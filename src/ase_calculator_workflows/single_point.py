@@ -42,6 +42,8 @@ class SinglePointConfig:
     vasp_vacuum: float | None = None
     vasp_cutoff: float | None = None
     vasp_setups: str | None = None
+    gpaw_vacuum: float | None = None
+    gpaw_grid_spacing: float | None = None
 
 
 @dataclass(frozen=True)
@@ -80,8 +82,8 @@ def _validate_positive_setting(config: SinglePointConfig, name: str) -> None:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp"):
-        raise ValueError("Engine must be 'gaussian', 'orca', 'nwchem', 'psi4', 'pyscf', 'xtb', 'cp2k', or 'vasp'.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw"):
+        raise ValueError("Engine must be 'gaussian', 'orca', 'nwchem', 'psi4', 'pyscf', 'xtb', 'cp2k', 'vasp', or 'gpaw'.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -130,14 +132,28 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             raise ValueError("vasp_setups must be 'minimal' or 'recommended'.")
     elif any(value is not None for value in vasp_options):
         raise ValueError("VASP-specific options can only be used with the VASP engine.")
+    gpaw_options = (config.gpaw_vacuum, config.gpaw_grid_spacing)
+    if config.engine == "gpaw":
+        if config.method.upper() != "PBE":
+            raise ValueError("GPAW currently supports only the PBE method.")
+        if config.basis.lower() != "grid":
+            raise ValueError("GPAW finite-difference mode uses a grid; use 'grid'.")
+        for name in ("gpaw_vacuum", "gpaw_grid_spacing"):
+            _validate_positive_setting(config, name)
+    elif any(value is not None for value in gpaw_options):
+        raise ValueError("GPAW-specific options can only be used with the GPAW engine.")
     if len(atoms) == 0 or np.any(atoms.numbers <= 0):
         raise ValueError("A geometry with real atoms is required.")
     if atoms.pbc.any() or atoms.constraints:
         raise ValueError("Only non-periodic, unconstrained geometries are supported.")
     if not np.isfinite(atoms.positions).all():
         raise ValueError("Atomic coordinates must be finite.")
-    if config.engine in ("cp2k", "vasp"):
-        vacuum = config.cp2k_vacuum if config.engine == "cp2k" else config.vasp_vacuum
+    if config.engine in ("cp2k", "vasp", "gpaw"):
+        vacuum = {
+            "cp2k": config.cp2k_vacuum,
+            "vasp": config.vasp_vacuum,
+            "gpaw": config.gpaw_vacuum,
+        }[config.engine]
         assert vacuum is not None
         with np.errstate(over="ignore", invalid="ignore"):
             cell = np.ptp(atoms.positions, axis=0) + 2 * float(vacuum)
@@ -150,7 +166,7 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
     executable = shutil.which(config.executable)
     if executable is None:
         raise FileNotFoundError(f"Executable not found or not executable: {config.executable}")
-    if config.engine in ("psi4", "pyscf"):
+    if config.engine in ("psi4", "pyscf", "gpaw"):
         return Path(executable).absolute()
     return Path(executable).resolve()
 
@@ -162,6 +178,9 @@ def _settings(config: SinglePointConfig) -> dict:
             del settings[name]
     if config.engine != "vasp":
         for name in ("vasp_vacuum", "vasp_cutoff", "vasp_setups"):
+            del settings[name]
+    if config.engine != "gpaw":
+        for name in ("gpaw_vacuum", "gpaw_grid_spacing"):
             del settings[name]
     return settings
 
@@ -347,17 +366,22 @@ def _run_python_engine(
     (output / f"{engine}-input.json").write_text(json.dumps(_settings(config), indent=2) + "\n")
     worker = Path(__file__).resolve().with_name(f"_{engine}_worker.py")
     worker_log = output / f"{engine}-worker.log"
+    env = os.environ.copy()
+    if engine == "gpaw":
+        for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+            env[name] = str(config.nprocs)
     with worker_log.open("w") as log:
         try:
             subprocess.run(
                 [str(executable), str(worker), str(output)],
                 cwd=output,
+                env=env,
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 check=True,
             )
         except subprocess.CalledProcessError as exc:
-            engine_name = "Psi4" if engine == "psi4" else "PySCF"
+            engine_name = {"psi4": "Psi4", "pyscf": "PySCF", "gpaw": "GPAW"}[engine]
             raise RuntimeError(f"{engine_name} worker failed; inspect {worker_log}") from exc
     result = json.loads((output / f"{engine}-result.json").read_text())
     return {
@@ -391,10 +415,10 @@ def run_single_point(
     elif config.engine == "xtb":
         energy, xtb_version = _run_xtb(work, output, config, executable)
         log = output / "xtb.log"
-    elif config.engine in ("psi4", "pyscf"):
+    elif config.engine in ("psi4", "pyscf", "gpaw"):
         python_result = _run_python_engine(work, output, config, executable)
         energy = float(python_result["energy_ev"])
-        log = output / ("calculation.dat" if config.engine == "psi4" else "pyscf.log")
+        log = output / {"psi4": "calculation.dat", "pyscf": "pyscf.log", "gpaw": "gpaw.log"}[config.engine]
     else:
         if config.engine == "gaussian":
             calc = Gaussian(
@@ -449,7 +473,7 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "xtb", "cp2k", "vasp"):
+    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp"):
         write(output / "geometry.xyz", atoms, format="xyz")
     metadata = output / "metadata.json"
     metadata_data = {
