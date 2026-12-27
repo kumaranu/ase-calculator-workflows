@@ -34,6 +34,22 @@ ORCA_OUTPUT = """\
  ORCA TERMINATED NORMALLY
 """
 
+NWCHEM_OUTPUT = """\
+
+ Geometry "geometry" -> ""
+ -------------------------
+
+ Output coordinates in angstroms
+
+ No. Tag Charge X Y Z
+ ---------------------
+ 1 H 1.0 0.0 0.0 0.0
+ 2 H 1.0 0.0 0.0 0.74
+ NWChem SCF Module
+ Total SCF energy = -1.100000
+ Total times  cpu: 1.0s
+"""
+
 
 @pytest.fixture
 def molecule():
@@ -86,6 +102,55 @@ def test_nonfinite_orca_energy_is_rejected(tmp_path, molecule):
     with pytest.raises(RuntimeError, match="finite energy"):
         run_single_point(molecule, tmp_path / "run", config("orca", program))
     assert not (tmp_path / "run" / "metadata.json").exists()
+
+
+@pytest.mark.parametrize("method,expected", [
+    ("HF", ("task scf energy", "rhf")),
+    ("PBE", ("task dft energy", "xc xpbe96 cpbe96")),
+    ("B3LYP", ("task dft energy", "xc b3lyp")),
+])
+def test_nwchem_adapter_with_simulated_engine(tmp_path, molecule, method, expected):
+    output = NWCHEM_OUTPUT if method == "HF" else NWCHEM_OUTPUT.replace("SCF", "DFT")
+    program = executable(tmp_path, output)
+    result = run_single_point(molecule, tmp_path / "run",
+                              config("nwchem", program, method=method, nprocs=1))
+    content = (result.output_dir / "calculation.nwi").read_text().lower()
+    assert all(value in content for value in expected)
+    assert "sto-3g" in content
+    assert result.energy_ev == pytest.approx(-1.1 * Hartree)
+    assert json.loads(result.metadata.read_text())["settings"]["engine"] == "nwchem"
+
+
+@pytest.mark.parametrize("method,expected", [("HF", ("uhf", "nopen 1")),
+                                              ("PBE", ("odft", "mult 2"))])
+def test_nwchem_open_shell_input(tmp_path, method, expected):
+    atom = Atoms("H", positions=[[0, 0, 0]])
+    program = executable(tmp_path, NWCHEM_OUTPUT)
+    result = run_single_point(atom, tmp_path / "run",
+                              config("nwchem", program, method=method, multiplicity=2, nprocs=1))
+    content = (result.output_dir / "calculation.nwi").read_text().lower()
+    assert all(value in content for value in expected)
+
+
+def test_nwchem_missing_termination_is_rejected(tmp_path, molecule):
+    program = executable(tmp_path, NWCHEM_OUTPUT.replace("Total times  cpu:", "aborted"))
+    with pytest.raises(RuntimeError, match="normal termination"):
+        run_single_point(molecule, tmp_path / "run", config("nwchem", program, nprocs=1))
+    assert not (tmp_path / "run" / "metadata.json").exists()
+
+
+@pytest.mark.parametrize("overrides", [{"nprocs": 2}, {"nprocs": 1, "method": "MP2"}])
+def test_nwchem_unsupported_settings_are_rejected(tmp_path, molecule, overrides):
+    with pytest.raises(ValueError):
+        run_single_point(molecule, tmp_path / "run", config("nwchem", sys.executable, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+def test_nwchem_output_path_with_whitespace_is_rejected(tmp_path, molecule):
+    with pytest.raises(ValueError, match="output paths"):
+        run_single_point(molecule, tmp_path / "run with spaces",
+                         config("nwchem", sys.executable, nprocs=1))
+    assert not (tmp_path / "run with spaces").exists()
 
 
 @pytest.mark.parametrize("engine,exception", [

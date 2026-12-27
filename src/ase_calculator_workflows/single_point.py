@@ -1,4 +1,4 @@
-"""Run single-point calculations through ASE's Gaussian and ORCA adapters."""
+"""Run single-point calculations through ASE electronic-structure adapters."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import shutil
 import numpy as np
 from ase import Atoms
 from ase.calculators.gaussian import Gaussian
+from ase.calculators.nwchem import NWChem
 from ase.calculators.orca import ORCA, OrcaProfile
 from ase.io import read, write
 
@@ -45,8 +46,8 @@ def read_geometry(path: str | Path) -> Atoms:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca"):
-        raise ValueError("Engine must be 'gaussian' or 'orca'.")
+    if config.engine not in ("gaussian", "orca", "nwchem"):
+        raise ValueError("Engine must be 'gaussian', 'orca', or 'nwchem'.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -56,6 +57,11 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             raise ValueError(f"{name} must be an integer.")
     if config.multiplicity < 1 or config.nprocs < 1:
         raise ValueError("Multiplicity and nprocs must be positive.")
+    if config.engine == "nwchem":
+        if config.nprocs != 1:
+            raise ValueError("NWChem currently supports only nprocs=1.")
+        if config.method.upper() not in ("HF", "PBE", "B3LYP"):
+            raise ValueError("NWChem method must be HF, PBE, or B3LYP.")
     if len(atoms) == 0 or np.any(atoms.numbers <= 0):
         raise ValueError("A geometry with real atoms is required.")
     if atoms.pbc.any() or atoms.constraints:
@@ -78,6 +84,8 @@ def run_single_point(
     """Calculate an energy in eV; input atoms are not modified."""
     executable = _validate(atoms, config)
     output = Path(output_dir).resolve()
+    if config.engine == "nwchem" and not re.fullmatch(r"[A-Za-z0-9_./-]+", str(output)):
+        raise ValueError("NWChem output paths may contain only letters, digits, '/', '.', '_' and '-'.")
     output.mkdir(parents=True, exist_ok=False)
     work = atoms.copy()
     if config.engine == "gaussian":
@@ -93,7 +101,7 @@ def run_single_point(
         )
         log = output / "calculation.log"
         termination = "Normal termination of Gaussian"
-    else:
+    elif config.engine == "orca":
         calc = ORCA(
             profile=OrcaProfile(command=shlex.quote(str(executable))),
             directory=output,
@@ -104,6 +112,28 @@ def run_single_point(
         )
         log = output / "orca.out"
         termination = "ORCA TERMINATED NORMALLY"
+    else:
+        method = config.method.upper()
+        if method == "HF":
+            theory = {"theory": "scf", "scf": {
+                "nopen": config.multiplicity - 1,
+                "uhf" if config.multiplicity > 1 else "rhf": None,
+            }}
+        else:
+            dft: dict[str, int | None] = {"mult": config.multiplicity}
+            if config.multiplicity > 1:
+                dft["odft"] = None
+            theory = {"theory": "dft", "xc": method.lower(), "dft": dft}
+        calc = NWChem(
+            label="calculation",
+            directory=str(output),
+            command=f"{shlex.quote(str(executable))} calculation.nwi > calculation.nwo",
+            basis=config.basis,
+            charge=config.charge,
+            **theory,
+        )
+        log = output / "calculation.nwo"
+        termination = "Total times  cpu:"
     work.calc = calc
     energy = float(work.get_potential_energy())
     log_text = log.read_text(errors="replace")
