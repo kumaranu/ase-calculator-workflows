@@ -8,6 +8,8 @@ import sys
 
 from ase import Atoms
 from ase.calculators.calculator import CalculationFailed
+from ase.constraints import FixAtoms
+from ase.io import write
 from ase.units import Hartree
 import pytest
 
@@ -167,6 +169,8 @@ elif mode != "missing-json":
     Path("xtbout.json").write_text(json.dumps(result))
 energy = "nan" if mode == "nan" else "-1.100000012300"
 print(f" | TOTAL ENERGY {energy} Eh |")
+if mode == "duplicate-energy":
+    print(f" | TOTAL ENERGY {energy} Eh |")
 if mode != "missing-termination":
     print("normal termination of xtb")
 """
@@ -269,6 +273,11 @@ def molecule():
     return Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
 
 
+@pytest.fixture
+def water():
+    return Atoms("OH2", positions=[[0, 0, 0], [0, 0.76, 0.59], [0, -0.76, 0.59]])
+
+
 def executable(tmp_path, text, name="fake engine"):
     path = tmp_path / name
     path.write_text(f"#!{sys.executable}\nprint({text!r})\n")
@@ -363,6 +372,16 @@ def test_vasp_multiple_species_pseudopotential_order(tmp_path, fake_vasp):
     assert metadata["vasp_valence_electrons"] == 8
     assert [Path(path).parent.name for path in metadata["vasp_pseudopotentials"]] == ["H", "O"]
     assert read_geometry(result.output_dir / "POSCAR").get_chemical_symbols() == ["H", "H", "O"]
+
+
+def test_vasp_triplet_oxygen_input(tmp_path, fake_vasp):
+    atoms = Atoms("O2", positions=[[0, 0, 0], [0, 0, 1.21]])
+    result = run_single_point(atoms, tmp_path / "run", vasp_config(fake_vasp, multiplicity=3))
+    incar = (result.output_dir / "INCAR").read_text().upper()
+    assert re.search(r"NUPDOWN\s*=\s*2", incar)
+    assert re.search(r"NELECT\s*=\s*12", incar)
+    assert re.search(r"ISPIN\s*=\s*2", incar)
+    assert json.loads(result.metadata.read_text())["vasp_valence_electrons"] == 12
 
 
 @pytest.mark.parametrize("setup,folder,valence", [("minimal", "Na", 1), ("recommended", "Na_pv", 7)])
@@ -538,6 +557,17 @@ def test_cp2k_legacy_energy_format(tmp_path, molecule, fake_cp2k, monkeypatch):
     assert result.energy_ev == pytest.approx(-1.1000000123 * Hartree, abs=1e-10)
 
 
+def test_cp2k_anion_multiple_elements(tmp_path, water, fake_cp2k):
+    result = run_single_point(
+        water, tmp_path / "run", cp2k_config(fake_cp2k, charge=-1, multiplicity=2),
+    )
+    content = (result.output_dir / "cp2k.inp").read_text()
+    assert "CHARGE -1" in content and "MULTIPLICITY 2" in content and "UKS .TRUE." in content
+    assert content.count("&KIND H\n") == 1 and content.count("&KIND O\n") == 1
+    assert content.count("POTENTIAL GTH-PBE") == 2
+    assert read_geometry(result.output_dir / "geometry.xyz").positions == pytest.approx(water.positions)
+
+
 @pytest.mark.parametrize("mode,message", [
     ("failure", "CP2K failed"),
     ("missing-termination", "normal termination"),
@@ -640,6 +670,19 @@ def test_xtb_single_point(tmp_path, molecule, fake_xtb, monkeypatch, method, gfn
     assert molecule.get_initial_charges().tolist() == [0.3, 0.7]
 
 
+def test_xtb_anion_multiple_elements(tmp_path, water, fake_xtb):
+    result = run_single_point(
+        water, tmp_path / "run",
+        config("xtb", fake_xtb, method="GFN2-xTB", basis="none", charge=-1, multiplicity=2),
+    )
+    args = json.loads((result.output_dir / "arguments.json").read_text())["args"]
+    assert args[args.index("--chrg") + 1] == "-1"
+    assert args[args.index("--uhf") + 1] == "1"
+    recorded = read_geometry(result.output_dir / "geometry.xyz")
+    assert recorded.get_chemical_symbols() == ["O", "H", "H"]
+    assert recorded.positions == pytest.approx(water.positions)
+
+
 @pytest.mark.parametrize("mode,message", [
     ("failure", "xTB failed"),
     ("missing-termination", "normal termination"),
@@ -651,6 +694,7 @@ def test_xtb_single_point(tmp_path, molecule, fake_xtb, monkeypatch, method, gfn
     ("json-huge", "does not match"),
     ("wrong-method", "unexpected method"),
     ("missing-version", "did not report its version"),
+    ("duplicate-energy", "one total energy"),
 ])
 def test_xtb_failure_is_reported(tmp_path, molecule, fake_xtb, monkeypatch, mode, message):
     monkeypatch.setenv("FAKE_XTB_MODE", mode)
@@ -702,6 +746,29 @@ def test_installed_xtb(tmp_path, method, charge, multiplicity, energy_hartree):
     assert "normal termination of xtb" in (result.output_dir / "xtb.log").read_text()
 
 
+def test_installed_xtb_water_anion_matches_direct_run(tmp_path, water):
+    program = os.environ.get("ASE_WORKFLOWS_XTB_EXECUTABLE")
+    if not program:
+        pytest.skip("Set ASE_WORKFLOWS_XTB_EXECUTABLE to an xTB executable")
+    result = run_single_point(
+        water, tmp_path / "workflow",
+        config("xtb", program, method="GFN2-xTB", basis="none", charge=-1, multiplicity=2, nprocs=1),
+    )
+    direct = tmp_path / "direct"
+    direct.mkdir()
+    write(direct / "water.xyz", water)
+    env = os.environ.copy()
+    env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    subprocess.run(
+        [str(Path(program).resolve()), "water.xyz", "--sp", "--gfn", "2", "--chrg", "-1",
+         "--uhf", "1", "--parallel", "1", "--norestart", "--json"],
+        cwd=direct, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True,
+    )
+    reference = json.loads((direct / "xtbout.json").read_text())
+    assert reference["number of unpaired electrons"] == 1
+    assert result.energy_ev / Hartree == pytest.approx(reference["total energy"], abs=1e-6)
+
+
 @pytest.fixture
 def fake_psi4(tmp_path, monkeypatch):
     (tmp_path / "psi4.py").write_text(FAKE_PSI4)
@@ -745,6 +812,20 @@ def test_pyscf_worker_settings(tmp_path, fake_pyscf, method, symbols, charge,
     assert metadata["resolved_executable"] == str(Path(sys.executable).absolute())
     assert atoms.calc is None
     assert atoms.get_initial_magnetic_moments().tolist() == [1] * len(atoms)
+
+
+def test_pyscf_charged_multielement_geometry(tmp_path, water, fake_pyscf):
+    result = run_single_point(
+        water, tmp_path / "run",
+        config("pyscf", sys.executable, method="B3LYP", basis="6-31G",
+               charge=-1, multiplicity=2, nprocs=3),
+    )
+    recorded = json.loads((result.output_dir / "pyscf.log").read_text())
+    assert recorded["reference"] == "UKS" and recorded["xc"] == "B3LYP"
+    assert recorded["charge"] == -1 and recorded["spin"] == 1
+    assert recorded["basis"] == "6-31G" and recorded["threads"] == 3
+    assert [atom[0] for atom in recorded["atom"]] == ["O", "H", "H"]
+    assert [atom[1] for atom in recorded["atom"]] == pytest.approx(water.positions)
 
 
 @pytest.mark.parametrize("variable,value,message", [
@@ -834,6 +915,22 @@ def test_psi4_adapter_in_separate_process(
     assert atoms.calc is None
 
 
+def test_psi4_charged_multielement_geometry(tmp_path, water, fake_psi4):
+    result = run_single_point(
+        water, tmp_path / "run",
+        config("psi4", sys.executable, method="B3LYP", basis="6-31G",
+               charge=-1, multiplicity=2, nprocs=3),
+    )
+    recorded = json.loads((result.output_dir / "calculation.dat").read_text().splitlines()[0])
+    assert recorded["method"] == "B3LYP/6-31G"
+    assert recorded["threads"] == 3 and recorded["reference"] == "uhf"
+    assert "-1 2" in recorded["geometry"] and "units angstrom" in recorded["geometry"]
+    rows = [line.split() for line in recorded["geometry"].splitlines()
+            if line.split() and line.split()[0] in ("O", "H")]
+    assert [row[0] for row in rows] == ["O", "H", "H"]
+    assert [[float(value) for value in row[1:]] for row in rows] == pytest.approx(water.positions)
+
+
 @pytest.mark.parametrize("variable,value,message", [
     ("FAKE_PSI4_FAIL", "1", "simulated Psi4 failure"),
     ("FAKE_PSI4_ENERGY", "nan", "finite energy"),
@@ -898,6 +995,25 @@ def test_real_ase_adapter_with_simulated_engine(tmp_path, molecule, engine, outp
     assert (result.output_dir / "geometry.xyz").exists()
 
 
+@pytest.mark.parametrize("engine,output,input_file", [
+    ("gaussian", GAUSSIAN_OUTPUT, "calculation.com"),
+    ("orca", ORCA_OUTPUT, "orca.inp"),
+])
+def test_ase_adapter_charged_multielement_input(tmp_path, water, engine, output, input_file):
+    program = executable(tmp_path, output)
+    result = run_single_point(
+        water, tmp_path / "run",
+        config(engine, program, method="B3LYP", basis="6-31G", charge=-1, multiplicity=2, nprocs=3),
+    )
+    content = (result.output_dir / input_file).read_text().lower()
+    assert "b3lyp" in content and "6-31g" in content
+    assert re.search(r"-1\s+2", content)
+    assert re.search(r"nproc(?:shared|s)\s*[= ]\s*3", content)
+    assert re.search(r"(?m)^\s*o\s+", content)
+    assert len(re.findall(r"(?m)^\s*h\s+", content)) == 2
+    assert read_geometry(result.output_dir / "geometry.xyz").positions == pytest.approx(water.positions)
+
+
 def test_gaussian_missing_termination_does_not_report_success(tmp_path, molecule):
     program = executable(tmp_path, GAUSSIAN_OUTPUT.replace("Normal termination of Gaussian", "aborted"))
     with pytest.raises(RuntimeError, match="normal termination"):
@@ -941,6 +1057,19 @@ def test_nwchem_open_shell_input(tmp_path, method, expected):
     assert all(value in content for value in expected)
 
 
+def test_nwchem_charged_multielement_input(tmp_path, water):
+    program = executable(tmp_path, NWCHEM_OUTPUT.replace("SCF", "DFT"))
+    result = run_single_point(
+        water, tmp_path / "run",
+        config("nwchem", program, method="B3LYP", basis="6-31G", charge=-1, multiplicity=2, nprocs=1),
+    )
+    content = (result.output_dir / "calculation.nwi").read_text().lower()
+    assert re.search(r"(?m)^\s*charge\s+-1\s*$", content)
+    assert "xc b3lyp" in content and "mult 2" in content and "odft" in content
+    assert re.search(r"(?m)^\s*o\s+", content)
+    assert len(re.findall(r"(?m)^\s*h\s+", content)) == 2
+
+
 def test_nwchem_missing_termination_is_rejected(tmp_path, molecule):
     program = executable(tmp_path, NWCHEM_OUTPUT.replace("Total times  cpu:", "aborted"))
     with pytest.raises(RuntimeError, match="normal termination"):
@@ -971,6 +1100,84 @@ def test_nwchem_cli(tmp_path, capsys):
             "--basis", "STO-3G", "--charge", "0", "--multiplicity", "1"]
     assert main(args) == 0
     assert "Energy:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("engine,env_var", [
+    ("gaussian", "ASE_WORKFLOWS_GAUSSIAN_EXECUTABLE"),
+    ("orca", "ASE_WORKFLOWS_ORCA_EXECUTABLE"),
+    ("nwchem", "ASE_WORKFLOWS_NWCHEM_EXECUTABLE"),
+    ("psi4", "ASE_WORKFLOWS_PSI4_PYTHON"),
+    ("pyscf", "ASE_WORKFLOWS_PYSCF_PYTHON"),
+])
+@pytest.mark.parametrize("symbols,positions,charge,multiplicity,energy_hartree", [
+    ("H2", [[0, 0, 0], [0, 0, 0.74]], 0, 1, -1.1167593),
+    ("H", [[0, 0, 0]], 0, 2, -0.4665818),
+    ("OH2", [[0, 0, 0], [0, 0.76, 0.59], [0, -0.76, 0.59]], 0, 1, -74.9636308),
+    ("OH2", [[0, 0, 0], [0, 0.76, 0.59], [0, -0.76, 0.59]], -1, 2, -74.3811367),
+])
+def test_installed_engines_agree_on_hf_reference(
+    tmp_path, engine, env_var, symbols, positions, charge, multiplicity, energy_hartree,
+):
+    program = os.environ.get(env_var)
+    if not program:
+        pytest.skip(f"Set {env_var} to run this integration test")
+    atoms = Atoms(symbols, positions=positions)
+    result = run_single_point(
+        atoms, tmp_path / "run",
+        config(engine, program, method="UHF" if engine == "gaussian" and multiplicity > 1 else "HF",
+               basis="STO-3G", charge=charge,
+               multiplicity=multiplicity, nprocs=1),
+    )
+    assert result.energy_ev / Hartree == pytest.approx(energy_hartree, abs=1e-4)
+    assert atoms.positions.tolist() == positions
+    assert atoms.calc is None
+
+
+@pytest.mark.parametrize("method,charge,multiplicity,energy_hartree", [
+    ("PBE", 0, 1, -1.1520728),
+    ("B3LYP", 0, 1, -1.1654184),
+    ("PBE", 1, 2, -0.5405484),
+    ("B3LYP", 1, 2, -0.5423461),
+])
+def test_installed_nwchem_dft_reference(tmp_path, method, charge, multiplicity, energy_hartree):
+    program = os.environ.get("ASE_WORKFLOWS_NWCHEM_EXECUTABLE")
+    if not program:
+        pytest.skip("Set ASE_WORKFLOWS_NWCHEM_EXECUTABLE to an NWChem executable")
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
+    result = run_single_point(
+        atoms, tmp_path / "run",
+        config("nwchem", program, method=method, basis="STO-3G", charge=charge,
+               multiplicity=multiplicity, nprocs=1),
+    )
+    assert result.energy_ev / Hartree == pytest.approx(energy_hartree, abs=3e-3)
+
+
+@pytest.mark.parametrize("engine,overrides", [
+    ("gaussian", {}),
+    ("orca", {}),
+    ("nwchem", {"nprocs": 1}),
+    ("psi4", {}),
+    ("pyscf", {}),
+    ("xtb", {"method": "GFN2-xTB", "basis": "none"}),
+    ("cp2k", {"method": "PBE", "cp2k_vacuum": 6, "cp2k_cutoff": 400, "cp2k_potential": "GTH-PBE"}),
+    ("vasp", {"method": "PBE", "basis": "plane-wave", "vasp_vacuum": 6,
+              "vasp_cutoff": 400, "vasp_setups": "minimal"}),
+])
+@pytest.mark.parametrize("geometry_problem", ["empty", "nonfinite", "periodic", "constrained"])
+def test_all_engines_reject_invalid_geometry_before_creating_output(tmp_path, engine, overrides, geometry_problem):
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
+    if geometry_problem == "empty":
+        atoms = Atoms()
+    elif geometry_problem == "nonfinite":
+        atoms.positions[0, 0] = float("nan")
+    elif geometry_problem == "periodic":
+        atoms.pbc = True
+    else:
+        atoms.set_constraint(FixAtoms(indices=[0]))
+    output = tmp_path / "run"
+    with pytest.raises(ValueError):
+        run_single_point(atoms, output, config(engine, sys.executable, **overrides))
+    assert not output.exists()
 
 
 @pytest.mark.parametrize("engine,exception", [

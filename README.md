@@ -33,10 +33,18 @@ To also run the small integration tests:
 ```bash
 ASE_WORKFLOWS_PSI4_PYTHON=/path/to/psi4-env/bin/python python -m pytest
 ASE_WORKFLOWS_PYSCF_PYTHON=/path/to/pyscf-env/bin/python python -m pytest
+ASE_WORKFLOWS_GAUSSIAN_EXECUTABLE=/path/to/g16 python -m pytest
+ASE_WORKFLOWS_ORCA_EXECUTABLE=/path/to/orca python -m pytest
+ASE_WORKFLOWS_NWCHEM_EXECUTABLE=/path/to/nwchem python -m pytest
 ASE_WORKFLOWS_XTB_EXECUTABLE=/path/to/xtb python -m pytest
 CP2K_DATA_DIR=/path/to/cp2k/data ASE_WORKFLOWS_CP2K_EXECUTABLE=/path/to/cp2k.psmp python -m pytest
 VASP_PP_PATH=/path/to/vasp/potentials ASE_WORKFLOWS_VASP_EXECUTABLE=/path/to/vasp_std python -m pytest
 ```
+
+The optional engine tests include charged and open-shell examples and compare
+HF/STO-3G energies across the HF-capable engines for H, H2, and water. Supply
+any engine-specific data paths and runtime settings required by your installation.
+If NWChem requires `NWCHEM_BASIS_LIBRARY`, its directory path must end in `/`.
 
 ## Command line
 
