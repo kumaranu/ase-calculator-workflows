@@ -743,6 +743,162 @@ Path("abinit.abo").write_text("\\n".join(lines) + "\\n")
 
 
 @pytest.fixture
+def fake_castep(tmp_path):
+    path = tmp_path / "fake castep"
+    script = """\
+import json
+import os
+from pathlib import Path
+import sys
+
+mode = os.environ.get("FAKE_CASTEP_MODE", "")
+Path("arguments.json").write_text(json.dumps({
+    "args": sys.argv[1:],
+    "threads": [os.environ.get(name) for name in
+                ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
+}))
+if mode == "failure":
+    sys.exit(1)
+if mode == "missing-output":
+    sys.exit(0)
+if mode == "sample":
+    Path("calculation.castep").write_text(Path(os.environ["FAKE_CASTEP_SAMPLE"]).read_text())
+    sys.exit(0)
+lines = [
+    " | Welcome to Academic Release CASTEP version 23.1 |",
+    " number of  electrons : " + ("3.000" if mode == "odd-electrons" else "2.000"),
+    " treating system as non-spin-polarized",
+    " SCF loop      Energy           Energy gain       Timer   <-- SCF",
+]
+for i, gain in enumerate(("1e-2", "1e-6", "2e-6", "3e-6"), 1):
+    if mode == "before-window" and i == 2:
+        gain = "1e-4"
+    if mode == "missing-step" and i == 3:
+        continue
+    if mode == "unconverged" and i == 4:
+        gain = "1e-4"
+    if mode == "wide-window" and i >= 3:
+        gain = "9e-6"
+    lines.append(f" {i} -1.2500000E+00 {gain} 1.0 <-- SCF")
+if mode == "failure-warning":
+    lines.append("SCF cycles performed but system has not reached the groundstate")
+if mode != "missing-energy":
+    energy = "nan" if mode == "nan" else "-1.250000"
+    lines.append(f"Final energy = {energy} eV")
+if mode != "missing-completion":
+    lines.append("Finalisation time   = 0.1 s")
+Path("calculation.castep").write_text("\\n".join(lines) + "\\n")
+"""
+    path.write_text(f"#!{sys.executable}\n" + script)
+    path.chmod(0o755)
+    return str(path)
+
+
+def castep_config(program, **overrides):
+    values = dict(method="PBE", basis="plane-wave", nprocs=1,
+                  castep_vacuum=5.0, castep_cutoff=500.0)
+    values.update(overrides)
+    return config("castep", program, **values)
+
+
+def test_castep_single_point(tmp_path, water, fake_castep):
+    water.positions += [2.0, -3.0, 4.0]
+    original = water.copy()
+    result = run_single_point(water, tmp_path / "run with spaces", castep_config(fake_castep))
+    cell_text = (result.output_dir / "calculation.cell").read_text()
+    assert "%block species_pot\nC19\n%endblock species_pot" in cell_text
+    assert "kpoint_mp_grid : 1 1 1" in cell_text
+    generated = read(result.output_dir / "calculation.cell", format="castep-cell")
+    assert generated.positions == pytest.approx(original.positions - original.positions.min(axis=0) + 5)
+    assert generated.cell.lengths() == pytest.approx(
+        original.positions.max(axis=0) - original.positions.min(axis=0) + 10
+    )
+    param = (result.output_dir / "calculation.param").read_text()
+    assert "fix_occupancy : true" in param and "cut_off_energy : 500 eV" in param
+    assert json.loads((result.output_dir / "arguments.json").read_text()) == {
+        "args": ["calculation"], "threads": ["1"] * 3,
+    }
+    assert result.energy_ev == pytest.approx(-1.25)
+    assert json.loads(result.metadata.read_text())["castep_version"] == "23.1"
+    assert water.positions == pytest.approx(original.positions)
+    assert water.calc is None
+
+
+@pytest.mark.parametrize("mode,message", [
+    ("failure", "failed"), ("missing-output", "did not produce"),
+    ("missing-completion", "completion"), ("missing-energy", "final energy"),
+    ("unconverged", "converge"), ("wide-window", "converge"), ("missing-step", "converge"),
+    ("failure-warning", "converge"),
+    ("odd-electrons", "electron count"), ("nan", "finite energy"),
+])
+def test_castep_failures(tmp_path, molecule, fake_castep, monkeypatch, mode, message):
+    monkeypatch.setenv("FAKE_CASTEP_MODE", mode)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match=message):
+        run_single_point(molecule, output, castep_config(fake_castep))
+    assert not (output / "metadata.json").exists()
+
+
+def test_castep_convergence_uses_last_three_energies(tmp_path, molecule, fake_castep, monkeypatch):
+    monkeypatch.setenv("FAKE_CASTEP_MODE", "before-window")
+    result = run_single_point(molecule, tmp_path / "run", castep_config(fake_castep))
+    assert result.energy_ev == pytest.approx(-1.25)
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "HF"}, {"basis": "grid"}, {"nprocs": 2}, {"charge": 2},
+    {"charge": 1, "multiplicity": 2}, {"castep_vacuum": None},
+    {"castep_vacuum": 1e16}, {"castep_cutoff": 0}, {"castep_cutoff": float("nan")},
+])
+def test_castep_invalid_settings(tmp_path, molecule, fake_castep, overrides):
+    with pytest.raises(ValueError):
+        run_single_point(molecule, tmp_path / "run", castep_config(fake_castep, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+def test_castep_options_rejected_for_other_engines(tmp_path, molecule):
+    with pytest.raises(ValueError, match="CASTEP-specific"):
+        run_single_point(molecule, tmp_path / "run", config("orca", sys.executable, castep_cutoff=500))
+
+
+def test_castep_ase_reference_output(tmp_path, molecule, fake_castep, monkeypatch):
+    sample = Path(ase.__file__).parent / "test" / "testdata" / "castep" / "md.castep"
+    if not sample.is_file():
+        pytest.skip("ASE reference output is not installed")
+    text = sample.read_text()
+    loops = list(re.finditer(r"(?m)^.*SCF loop\s+Energy.*<-- SCF\s*$", text))
+    sample = tmp_path / "sample.castep"
+    sample.write_text(text[:loops[0].start()] + text[loops[-1].start():])
+    monkeypatch.setenv("FAKE_CASTEP_MODE", "sample")
+    monkeypatch.setenv("FAKE_CASTEP_SAMPLE", str(sample))
+    result = run_single_point(molecule, tmp_path / "run", castep_config(fake_castep))
+    assert result.energy_ev == pytest.approx(-1351.294716003)
+
+
+def test_castep_cli(tmp_path, molecule, fake_castep, capsys):
+    xyz = tmp_path / "h2.xyz"
+    write(xyz, molecule)
+    assert main(["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+                 "--engine", "castep", "--executable", fake_castep, "--method", "PBE",
+                 "--basis", "plane-wave", "--charge", "0", "--multiplicity", "1",
+                 "--castep-vacuum", "5", "--castep-cutoff", "500"]) == 0
+    assert "Energy:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("symbols,positions", [
+    ("H2", [[0, 0, 0], [0, 0, 0.74]]),
+    ("OH2", [[0, 0, 0], [0, 0.76, 0.59], [0, -0.76, 0.59]]),
+])
+def test_installed_castep(tmp_path, symbols, positions):
+    program = os.environ.get("ASE_WORKFLOWS_CASTEP_EXECUTABLE")
+    if not program:
+        pytest.skip("Set ASE_WORKFLOWS_CASTEP_EXECUTABLE to run CASTEP integration tests")
+    result = run_single_point(Atoms(symbols, positions=positions), tmp_path / "run", castep_config(program))
+    assert math.isfinite(result.energy_ev)
+    assert json.loads(result.metadata.read_text())["castep_version"]
+
+
+@pytest.fixture
 def fake_aims(tmp_path):
     path = tmp_path / "fake aims"
     script = """\
