@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 from typing import TypedDict
+from xml.etree import ElementTree
 
 import numpy as np
 from ase import Atoms
@@ -21,7 +22,7 @@ from ase.calculators.gaussian import Gaussian
 from ase.calculators.nwchem import NWChem
 from ase.calculators.orca import ORCA, OrcaProfile
 from ase.io import read, write
-from ase.units import Hartree
+from ase.units import Hartree, Rydberg
 
 
 _XTB_METHODS = {"gfn0-xtb": 0, "gfn1-xtb": 1, "gfn2-xtb": 2}
@@ -44,6 +45,10 @@ class SinglePointConfig:
     vasp_setups: str | None = None
     gpaw_vacuum: float | None = None
     gpaw_grid_spacing: float | None = None
+    espresso_vacuum: float | None = None
+    espresso_ecutwfc: float | None = None
+    espresso_ecutrho: float | None = None
+    espresso_pseudopotentials: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -82,8 +87,8 @@ def _validate_positive_setting(config: SinglePointConfig, name: str) -> None:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw"):
-        raise ValueError("Engine must be 'gaussian', 'orca', 'nwchem', 'psi4', 'pyscf', 'xtb', 'cp2k', 'vasp', or 'gpaw'.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso"):
+        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, or espresso.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -142,17 +147,56 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             _validate_positive_setting(config, name)
     elif any(value is not None for value in gpaw_options):
         raise ValueError("GPAW-specific options can only be used with the GPAW engine.")
+    espresso_options = (config.espresso_vacuum, config.espresso_ecutwfc,
+                        config.espresso_ecutrho, config.espresso_pseudopotentials)
+    if config.engine == "espresso":
+        if config.method.upper() != "PBE" or config.basis.lower() != "plane-wave":
+            raise ValueError("Quantum ESPRESSO requires PBE and the 'plane-wave' basis.")
+        for name in ("espresso_vacuum", "espresso_ecutwfc", "espresso_ecutrho"):
+            _validate_positive_setting(config, name)
+        pseudos = config.espresso_pseudopotentials
+        if not isinstance(pseudos, dict) or set(pseudos) != set(atoms.get_chemical_symbols()):
+            raise ValueError("Quantum ESPRESSO requires one pseudopotential for each element.")
+        for symbol, filename in pseudos.items():
+            if not isinstance(filename, str) or not filename or not Path(filename).is_file():
+                raise ValueError(f"Quantum ESPRESSO pseudopotential for {symbol} must be an existing file.")
+        valence = 0.0
+        for symbol, filename in pseudos.items():
+            try:
+                root = ElementTree.parse(filename).getroot()
+                header = root.find("PP_HEADER")
+                if root.tag != "UPF" or header is None or not root.get("version", "").startswith("2."):
+                    raise ValueError("Expected UPF version 2.")
+                if header.get("element", "").strip() != symbol:
+                    raise ValueError("Element does not match.")
+                if (header.get("has_so", "").strip().lower() in ("true", "t", "1")
+                        or header.get("relativistic", "").strip().lower() == "full"):
+                    raise ValueError("Spin-orbit pseudopotentials are not supported.")
+                charge = float(header.attrib["z_valence"])
+                if not math.isfinite(charge) or charge <= 0:
+                    raise ValueError("Invalid valence charge.")
+            except (OSError, ElementTree.ParseError, KeyError, ValueError) as exc:
+                raise ValueError(f"Invalid UPF 2 pseudopotential for {symbol}: {filename}") from exc
+            valence += atoms.get_chemical_symbols().count(symbol) * charge
+        valence -= config.charge
+        unpaired = config.multiplicity - 1
+        if (not math.isfinite(valence) or not valence.is_integer() or valence <= 0
+                or unpaired > valence or (int(valence) - unpaired) % 2):
+            raise ValueError("Charge and multiplicity are inconsistent with the pseudopotential valence electrons.")
+    elif any(value is not None for value in espresso_options):
+        raise ValueError("Quantum ESPRESSO-specific options can only be used with the espresso engine.")
     if len(atoms) == 0 or np.any(atoms.numbers <= 0):
         raise ValueError("A geometry with real atoms is required.")
     if atoms.pbc.any() or atoms.constraints:
         raise ValueError("Only non-periodic, unconstrained geometries are supported.")
     if not np.isfinite(atoms.positions).all():
         raise ValueError("Atomic coordinates must be finite.")
-    if config.engine in ("cp2k", "vasp", "gpaw"):
+    if config.engine in ("cp2k", "vasp", "gpaw", "espresso"):
         vacuum = {
             "cp2k": config.cp2k_vacuum,
             "vasp": config.vasp_vacuum,
             "gpaw": config.gpaw_vacuum,
+            "espresso": config.espresso_vacuum,
         }[config.engine]
         assert vacuum is not None
         with np.errstate(over="ignore", invalid="ignore"):
@@ -182,7 +226,75 @@ def _settings(config: SinglePointConfig) -> dict:
     if config.engine != "gpaw":
         for name in ("gpaw_vacuum", "gpaw_grid_spacing"):
             del settings[name]
+    if config.engine != "espresso":
+        for name in ("espresso_vacuum", "espresso_ecutwfc", "espresso_ecutrho", "espresso_pseudopotentials"):
+            del settings[name]
     return settings
+
+
+def _run_espresso(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
+    assert config.espresso_pseudopotentials is not None
+    assert config.espresso_vacuum is not None
+    write(output / "geometry.xyz", atoms, format="xyz")
+    atoms.center(vacuum=config.espresso_vacuum)
+    atoms.pbc = True
+    unpaired = config.multiplicity - 1
+    atoms.set_initial_magnetic_moments([0.1 if unpaired else 0.0] * len(atoms))
+    pseudo_dir = output / "pseudo"
+    pseudo_dir.mkdir()
+    pseudos = {}
+    for symbol, filename in config.espresso_pseudopotentials.items():
+        target = f"{symbol}.UPF"
+        shutil.copyfile(filename, pseudo_dir / target)
+        pseudos[symbol] = target
+    system: dict[str, str | float | int | bool | None] = {
+        "ecutwfc": config.espresso_ecutwfc, "ecutrho": config.espresso_ecutrho,
+        "input_dft": "PBE", "tot_charge": config.charge, "occupations": "fixed",
+        "nspin": 2 if unpaired else 1, "nosym": True,
+    }
+    if unpaired:
+        system["tot_magnetization"] = unpaired
+    write(output / "espresso.pwi", atoms, format="espresso-in", pseudopotentials=pseudos,
+          input_data={"control": {"calculation": "scf", "pseudo_dir": "./pseudo",
+                                  "outdir": "./scratch", "prefix": "calculation"},
+                      "system": system, "electrons": {"conv_thr": 1e-8, "electron_maxstep": 100}},
+          kpts=None)
+    log_path = output / "espresso.pwo"
+    env = os.environ.copy()
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        env[name] = str(config.nprocs)
+    with log_path.open("w") as log:
+        try:
+            subprocess.run([str(executable), "-in", "espresso.pwi"], cwd=output, env=env,
+                           stdout=log, stderr=subprocess.STDOUT, check=True)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"Quantum ESPRESSO failed; inspect {log_path}") from exc
+    text = log_path.read_text(errors="replace")
+    if "JOB DONE." not in text:
+        raise RuntimeError(f"Quantum ESPRESSO did not report normal termination; inspect {log_path}")
+    if "convergence NOT achieved" in text or len(re.findall(r"convergence has been achieved in", text)) != 1:
+        raise RuntimeError(f"Quantum ESPRESSO did not report SCF convergence; inspect {log_path}")
+    if unpaired:
+        moments = re.findall(r"(?m)^\s*total magnetization\s*=\s*(\S+)\s+Bohr mag/cell", text)
+        try:
+            moment = float(moments[-1]) if moments else float("nan")
+        except ValueError as exc:
+            raise RuntimeError(f"Quantum ESPRESSO reported an invalid spin projection; inspect {log_path}") from exc
+        if not math.isfinite(moment) or not math.isclose(moment, unpaired, abs_tol=0.01):
+            raise RuntimeError(f"Quantum ESPRESSO did not retain the requested spin projection; inspect {log_path}")
+    energies = re.findall(r"(?m)^\s*!\s+total energy\s*=\s*(\S+)\s+Ry\s*$", text)
+    if len(energies) != 1:
+        raise RuntimeError(f"Quantum ESPRESSO did not report one total energy; inspect {log_path}")
+    try:
+        energy = float(energies[0].replace("D", "E"))
+    except ValueError as exc:
+        raise RuntimeError(f"Quantum ESPRESSO reported an invalid energy; inspect {log_path}") from exc
+    if not math.isfinite(energy):
+        raise RuntimeError(f"Quantum ESPRESSO did not return a finite energy; inspect {log_path}")
+    versions = re.findall(r"(?m)^\s*Program PWSCF\s+v\.?\s*(\S+)", text)
+    if len(versions) != 1:
+        raise RuntimeError(f"Quantum ESPRESSO did not report its version; inspect {log_path}")
+    return energy * Rydberg, versions[0]
 
 
 def _run_vasp(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> _VaspResult:
@@ -404,8 +516,12 @@ def run_single_point(
     python_result = None
     xtb_version = None
     cp2k_version = None
+    espresso_version = None
     vasp_result = None
-    if config.engine == "vasp":
+    if config.engine == "espresso":
+        energy, espresso_version = _run_espresso(work, output, config, executable)
+        log = output / "espresso.pwo"
+    elif config.engine == "vasp":
         vasp_result = _run_vasp(work, output, config, executable)
         energy = float(vasp_result["energy_ev"])
         log = output / "OUTCAR"
@@ -473,7 +589,7 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp"):
+    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso"):
         write(output / "geometry.xyz", atoms, format="xyz")
     metadata = output / "metadata.json"
     metadata_data = {
@@ -488,6 +604,8 @@ def run_single_point(
         metadata_data["xtb_version"] = xtb_version
     if cp2k_version is not None:
         metadata_data["cp2k_version"] = cp2k_version
+    if espresso_version is not None:
+        metadata_data["espresso_version"] = espresso_version
     if vasp_result is not None:
         metadata_data["vasp_version"] = vasp_result["vasp_version"]
         metadata_data["vasp_pseudopotentials"] = vasp_result["pseudopotentials"]
