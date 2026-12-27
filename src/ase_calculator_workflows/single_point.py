@@ -1,4 +1,4 @@
-"""Run single-point calculations through ASE electronic-structure adapters."""
+"""Run single-point electronic-structure calculations with ASE geometries."""
 
 from __future__ import annotations
 
@@ -39,10 +39,10 @@ class SinglePointResult:
     metadata: Path
 
 
-class _Psi4Result(TypedDict):
+class _PythonEngineResult(TypedDict):
     energy_ev: float
     ase_version: str
-    psi4_version: str
+    engine_version: str
 
 
 def read_geometry(path: str | Path) -> Atoms:
@@ -54,8 +54,8 @@ def read_geometry(path: str | Path) -> Atoms:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4"):
-        raise ValueError("Engine must be 'gaussian', 'orca', 'nwchem', or 'psi4'.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf"):
+        raise ValueError("Engine must be 'gaussian', 'orca', 'nwchem', 'psi4', or 'pyscf'.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -70,6 +70,8 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             raise ValueError("NWChem currently supports only nprocs=1.")
         if config.method.upper() not in ("HF", "PBE", "B3LYP"):
             raise ValueError("NWChem method must be HF, PBE, or B3LYP.")
+    if config.engine == "pyscf" and config.method.upper() not in ("HF", "PBE", "B3LYP"):
+        raise ValueError("PySCF method must be HF, PBE, or B3LYP.")
     if len(atoms) == 0 or np.any(atoms.numbers <= 0):
         raise ValueError("A geometry with real atoms is required.")
     if atoms.pbc.any() or atoms.constraints:
@@ -83,18 +85,19 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
     executable = shutil.which(config.executable)
     if executable is None:
         raise FileNotFoundError(f"Executable not found or not executable: {config.executable}")
-    if config.engine == "psi4":
+    if config.engine in ("psi4", "pyscf"):
         return Path(executable).absolute()
     return Path(executable).resolve()
 
 
-def _run_psi4(
+def _run_python_engine(
     atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path
-) -> _Psi4Result:
+) -> _PythonEngineResult:
+    engine = config.engine
     write(output / "geometry.xyz", atoms, format="xyz")
-    (output / "psi4-input.json").write_text(json.dumps(asdict(config), indent=2) + "\n")
-    worker = Path(__file__).resolve().with_name("_psi4_worker.py")
-    worker_log = output / "psi4-worker.log"
+    (output / f"{engine}-input.json").write_text(json.dumps(asdict(config), indent=2) + "\n")
+    worker = Path(__file__).resolve().with_name(f"_{engine}_worker.py")
+    worker_log = output / f"{engine}-worker.log"
     with worker_log.open("w") as log:
         try:
             subprocess.run(
@@ -105,8 +108,14 @@ def _run_psi4(
                 check=True,
             )
         except subprocess.CalledProcessError as exc:
-            raise RuntimeError(f"Psi4 worker failed; inspect {worker_log}") from exc
-    return json.loads((output / "psi4-result.json").read_text())
+            engine_name = "Psi4" if engine == "psi4" else "PySCF"
+            raise RuntimeError(f"{engine_name} worker failed; inspect {worker_log}") from exc
+    result = json.loads((output / f"{engine}-result.json").read_text())
+    return {
+        "energy_ev": result["energy_ev"],
+        "ase_version": result["ase_version"],
+        "engine_version": result[f"{engine}_version"],
+    }
 
 
 def run_single_point(
@@ -119,11 +128,11 @@ def run_single_point(
         raise ValueError("NWChem output paths may contain only letters, digits, '/', '.', '_' and '-'.")
     output.mkdir(parents=True, exist_ok=False)
     work = atoms.copy()
-    psi4_result = None
-    if config.engine == "psi4":
-        psi4_result = _run_psi4(work, output, config, executable)
-        energy = float(psi4_result["energy_ev"])
-        log = output / "calculation.dat"
+    python_result = None
+    if config.engine in ("psi4", "pyscf"):
+        python_result = _run_python_engine(work, output, config, executable)
+        energy = float(python_result["energy_ev"])
+        log = output / ("calculation.dat" if config.engine == "psi4" else "pyscf.log")
     else:
         if config.engine == "gaussian":
             calc = Gaussian(
@@ -178,16 +187,16 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if psi4_result is None:
+    if python_result is None:
         write(output / "geometry.xyz", atoms, format="xyz")
     metadata = output / "metadata.json"
     metadata_data = {
         "energy_ev": energy,
         "settings": asdict(config),
         "resolved_executable": str(executable),
-        "ase_version": psi4_result["ase_version"] if psi4_result is not None else version("ase"),
+        "ase_version": python_result["ase_version"] if python_result is not None else version("ase"),
     }
-    if psi4_result is not None:
-        metadata_data["psi4_version"] = psi4_result["psi4_version"]
+    if python_result is not None:
+        metadata_data[f"{config.engine}_version"] = python_result["engine_version"]
     metadata.write_text(json.dumps(metadata_data, indent=2, allow_nan=False) + "\n")
     return SinglePointResult(energy, output, metadata)

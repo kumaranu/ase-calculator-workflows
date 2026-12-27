@@ -1,9 +1,9 @@
 # ASE Calculator Workflows
 
 A standalone Python API and CLI for isolated-molecule **single-point energies**
-using ASE's Gaussian, ORCA, NWChem, and Psi4 interfaces. This is separate from the
-docking website and can be integrated later. Other calculators and workflows
-are not yet implemented.
+using ASE geometries with Gaussian, ORCA, NWChem, Psi4, and PySCF. This is
+separate from the docking website and can be integrated later. Other calculators
+and workflows are not yet implemented.
 
 **Research use only; not scientifically validated.** These calculations do
 not optimize structures or compute binding energies, free energies, or
@@ -24,12 +24,14 @@ python -m pytest
 Install and configure the desired engine separately, including any required
 licenses, environment variables, runtime libraries, and scratch space. No
 engine is included. Gaussian, ORCA, and NWChem require their executable path or
-name on PATH. For Psi4, supply the path to a Python interpreter with both Psi4
-and ASE installed; this is not the Psi4 command-line executable. Tests normally
-use simulated engines. To also run the small Psi4 integration tests:
+name on PATH. For Psi4 or PySCF, supply the path to a Python interpreter with
+ASE and the chosen engine installed; for Psi4 this is not the Psi4 command-line
+executable. Tests normally use simulated engines. To also run the small
+integration tests:
 
 ```bash
 ASE_WORKFLOWS_PSI4_PYTHON=/path/to/psi4-env/bin/python python -m pytest
+ASE_WORKFLOWS_PYSCF_PYTHON=/path/to/pyscf-env/bin/python python -m pytest
 ```
 
 ## Command line
@@ -50,6 +52,10 @@ ase-single-point --geometry water.xyz --output water-nwchem \
 ase-single-point --geometry water.xyz --output water-psi4 \
   --engine psi4 --executable /path/to/psi4-env/bin/python \
   --method B3LYP --basis 6-31G --charge 0 --multiplicity 1 --nprocs 1
+
+ase-single-point --geometry water.xyz --output water-pyscf \
+  --engine pyscf --executable /path/to/pyscf-env/bin/python \
+  --method PBE --basis 6-31G --charge 0 --multiplicity 1 --nprocs 1
 ```
 
 Input must have exactly one geometry, explicit atoms including hydrogens, and
@@ -66,16 +72,22 @@ count. It uses a restricted reference for singlets and an unrestricted
 reference for higher multiplicities; not every Psi4 method supports both.
 Initial atomic magnetic moments are not used to select the spin state.
 
+PySCF runs its Python API in a separate process, with `nprocs` specifying its
+thread count. It currently supports HF, PBE, and B3LYP, using restricted
+references for singlets and unrestricted references for higher multiplicities.
+Initial atomic magnetic moments are not used to select the spin state.
+
 The output directory must not already exist. It contains engine input/output
 files, `geometry.xyz`, and `metadata.json` with the settings, ASE version, and
-energy in eV. Psi4 also writes its input settings, calculator output, worker
-log, and result, and records the worker's ASE and Psi4 versions in metadata.
+energy in eV. Psi4 and PySCF also write input settings, calculator output,
+worker logs, and results, and record the worker's ASE and engine versions in
+metadata. PySCF also writes an SCF checkpoint.
 The engine may create additional files. Metadata is written last; failure can
 leave a partial directory without metadata. Gaussian and ORCA must report
-normal termination, NWChem must report its timing marker, and Psi4's Python
-call must return successfully. All engines must return a finite energy, but
-these checks do not establish scientific validity or convergence. Check the
-original engine output.
+normal termination, NWChem must report its timing marker, and the Psi4 and
+PySCF Python calls must return successfully. PySCF must also report SCF
+convergence. All engines must return a finite energy, but these checks do not
+establish scientific validity. Check the original engine output and convergence.
 
 ## Python API
 
