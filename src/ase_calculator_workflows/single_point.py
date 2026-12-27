@@ -106,8 +106,8 @@ def _validate_positive_setting(config: SinglePointConfig, name: str) -> None:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac"):
-        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, or mopac.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas"):
+        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, mopac, or openmolcas.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -117,6 +117,15 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             raise ValueError(f"{name} must be an integer.")
     if config.multiplicity < 1 or config.nprocs < 1:
         raise ValueError("Multiplicity and nprocs must be positive.")
+    if config.engine == "openmolcas":
+        if config.method.upper() not in ("HF", "PBE", "B3LYP"):
+            raise ValueError("OpenMolcas method must be HF, PBE, or B3LYP.")
+        if config.basis.lower() not in ("sto-3g", "3-21g", "6-31g"):
+            raise ValueError("OpenMolcas basis must be STO-3G, 3-21G, or 6-31G.")
+        if config.nprocs != 1 or config.multiplicity != 1:
+            raise ValueError("OpenMolcas currently supports only singlets with nprocs=1.")
+        if int(atoms.numbers.sum()) - config.charge <= 0:
+            raise ValueError("OpenMolcas requires a positive electron count.")
     if config.engine == "mopac":
         if config.method.upper() not in ("PM7", "PM6", "PM3", "AM1"):
             raise ValueError("MOPAC method must be PM7, PM6, PM3, or AM1.")
@@ -427,6 +436,56 @@ def _settings(config: SinglePointConfig) -> dict:
         for name in ("castep_vacuum", "castep_cutoff"):
             del settings[name]
     return settings
+
+
+def _run_openmolcas(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
+    write(output / "geometry.xyz", atoms, format="xyz", fmt="% .17g")
+    functional = "" if config.method.upper() == "HF" else f"  KSDFT = {config.method.upper()}\n"
+    (output / "calculation.input").write_text(
+        "&GATEWAY\n  COORD = geometry.xyz\n"
+        f"  BASIS = {config.basis.upper()}\n  GROUP = NOSYM\n"
+        f"&SEWARD\n&SCF\n  CHARGE = {config.charge}\n{functional}  ITERATIONS = 100\n"
+    )
+    log_path = output / "openmolcas.log"
+    env = os.environ.copy()
+    env.update({
+        "Project": "calculation", "MOLCAS_PROJECT": "calculation",
+        "WorkDir": str(output / "scratch"), "CurrDir": str(output),
+        "MOLCAS_NPROCS": "1", "MOLCAS_THREADS": "1",
+        "MOLCAS_NEW_WORKDIR": "NO", "MOLCAS_KEEP_WORKDIR": "YES",
+    })
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        env[name] = "1"
+    with log_path.open("w") as log:
+        try:
+            subprocess.run([str(executable), "-ign", "calculation.input"], cwd=output, env=env,
+                           stdout=log, stderr=subprocess.STDOUT, check=True)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"OpenMolcas failed; inspect {log_path}") from exc
+    text = log_path.read_text(errors="replace")
+    if len(re.findall(r"(?m)^\s*\.# Happy landing! #\.\s*$", text)) != 1:
+        raise RuntimeError(f"OpenMolcas did not report normal termination; inspect {log_path}")
+    completed = list(re.finditer(
+        r"(?mi)^--- Stop Module:\s*scf\b[^\n]*/rc=_RC_ALL_IS_WELL_\s*---\s*$", text,
+    ))
+    convergence = list(re.finditer(r"(?m)^\s*Convergence after\s+\d+\s+Macro Iterations\s*$", text))
+    energy_label = "SCF" if config.method.upper() == "HF" else "KS-DFT"
+    energies = list(re.finditer(rf"(?m)^::\s*Total {energy_label} energy\s+(\S+)\s*$", text))
+    if len(completed) != 1 or len(convergence) != 1:
+        raise RuntimeError(f"OpenMolcas did not report SCF convergence; inspect {log_path}")
+    if (len(energies) != 1
+            or not convergence[0].end() < energies[0].start() < completed[0].start()):
+        raise RuntimeError(f"OpenMolcas did not report one final SCF energy; inspect {log_path}")
+    try:
+        energy = float(energies[0].group(1).replace("D", "E").replace("d", "e"))
+    except ValueError as exc:
+        raise RuntimeError(f"OpenMolcas reported an invalid energy; inspect {log_path}") from exc
+    if not math.isfinite(energy):
+        raise RuntimeError(f"OpenMolcas did not return a finite energy; inspect {log_path}")
+    versions = re.findall(r"(?m)^\s*OPENMOLCAS[A-Z]*\s+version:\s*(\S+)", text)
+    if len(versions) != 1:
+        raise RuntimeError(f"OpenMolcas did not report one version; inspect {log_path}")
+    return energy * Hartree, versions[0]
 
 
 def _run_mopac(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
@@ -1235,8 +1294,12 @@ def run_single_point(
     aims_version = None
     castep_version = None
     mopac_version = None
+    openmolcas_version = None
     vasp_result = None
-    if config.engine == "mopac":
+    if config.engine == "openmolcas":
+        energy, openmolcas_version = _run_openmolcas(work, output, config, executable)
+        log = output / "openmolcas.log"
+    elif config.engine == "mopac":
         energy, mopac_version = _run_mopac(work, output, config, executable)
         log = output / "calculation.out"
     elif config.engine == "castep":
@@ -1334,7 +1397,7 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac"):
+    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas"):
         write(output / "geometry.xyz", atoms, format="xyz")
     metadata = output / "metadata.json"
     metadata_data = {
@@ -1368,6 +1431,8 @@ def run_single_point(
     if mopac_version is not None:
         metadata_data["mopac_version"] = mopac_version
         metadata_data["mopac_energy_quantity"] = "heat_of_formation"
+    if openmolcas_version is not None:
+        metadata_data["openmolcas_version"] = openmolcas_version
     if vasp_result is not None:
         metadata_data["vasp_version"] = vasp_result["vasp_version"]
         metadata_data["vasp_pseudopotentials"] = vasp_result["pseudopotentials"]

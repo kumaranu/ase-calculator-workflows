@@ -743,6 +743,139 @@ Path("abinit.abo").write_text("\\n".join(lines) + "\\n")
 
 
 @pytest.fixture
+def fake_openmolcas(tmp_path):
+    path = tmp_path / "fake pymolcas"
+    script = """\
+import json
+import os
+from pathlib import Path
+import sys
+
+mode = os.environ.get("FAKE_OPENMOLCAS_MODE", "")
+Path("arguments.json").write_text(json.dumps({
+    "args": sys.argv[1:],
+    "workdir": os.environ.get("WorkDir"),
+    "project": os.environ.get("Project"),
+    "nprocs": os.environ.get("MOLCAS_NPROCS"),
+    "threads": [os.environ.get(name) for name in
+                ("MOLCAS_THREADS", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
+}))
+if mode == "failure":
+    sys.exit(7)
+if mode != "missing-version":
+    print(" OPENMOLCASOPENMOLCA    version: v25.02 ?")
+if mode != "unconverged":
+    print(" Convergence after  4 Macro Iterations")
+input_text = Path("calculation.input").read_text()
+label = "KS-DFT" if "KSDFT" in input_text else "SCF"
+energy = "NaN" if mode == "nan" else "invalid" if mode == "invalid" else "-1.1167593075"
+if mode != "missing-energy":
+    print(f"::    Total {label} energy              {energy}")
+if mode == "duplicate-energy":
+    print(f"::    Total {label} energy              {energy}")
+rc = "_RC_NOT_CONVERGED_" if mode == "bad-module" else "_RC_ALL_IS_WELL_"
+print(f"--- Stop Module: scf at time /rc={rc} ---")
+if mode != "missing-termination":
+    print(".# Happy landing! #.")
+"""
+    path.write_text(f"#!{sys.executable}\n" + script)
+    path.chmod(0o755)
+    return str(path)
+
+
+def openmolcas_config(program, **overrides):
+    values = dict(method="HF", basis="STO-3G", nprocs=1)
+    values.update(overrides)
+    return config("openmolcas", program, **values)
+
+
+@pytest.mark.parametrize("method", ["HF", "PBE", "B3LYP"])
+def test_openmolcas_single_point(tmp_path, water, fake_openmolcas, method):
+    water.positions += [2.0, -3.0, 4.0]
+    water.set_initial_charges([0.3, -0.1, -0.2])
+    water.set_initial_magnetic_moments([2, 1, 1])
+    original = water.copy()
+    result = run_single_point(
+        water, tmp_path / "run with spaces", openmolcas_config(fake_openmolcas, method=method, charge=2),
+    )
+    text = (result.output_dir / "calculation.input").read_text()
+    assert "&GATEWAY" in text and "&SEWARD" in text and "&SCF" in text
+    assert "COORD = geometry.xyz" in text and "BASIS = STO-3G" in text
+    assert "GROUP = NOSYM" in text and "CHARGE = 2" in text and "ITERATIONS = 100" in text
+    assert (f"KSDFT = {method}" in text) == (method != "HF")
+    assert read(result.output_dir / "geometry.xyz").positions == pytest.approx(original.positions)
+    assert json.loads((result.output_dir / "arguments.json").read_text()) == {
+        "args": ["-ign", "calculation.input"], "workdir": str(result.output_dir / "scratch"),
+        "project": "calculation", "nprocs": "1", "threads": ["1"] * 4,
+    }
+    assert result.energy_ev == pytest.approx(-1.1167593075 * Hartree)
+    assert json.loads(result.metadata.read_text())["openmolcas_version"] == "v25.02"
+    assert water.positions == pytest.approx(original.positions)
+    assert water.get_initial_charges() == pytest.approx(original.get_initial_charges())
+    assert water.get_initial_magnetic_moments() == pytest.approx(original.get_initial_magnetic_moments())
+    assert water.calc is None
+
+
+@pytest.mark.parametrize("mode,message", [
+    ("failure", "failed"), ("missing-termination", "normal termination"),
+    ("unconverged", "SCF convergence"), ("bad-module", "SCF convergence"),
+    ("missing-energy", "final SCF energy"), ("duplicate-energy", "final SCF energy"),
+    ("invalid", "invalid energy"), ("nan", "finite energy"), ("missing-version", "version"),
+])
+def test_openmolcas_failures(tmp_path, molecule, fake_openmolcas, monkeypatch, mode, message):
+    monkeypatch.setenv("FAKE_OPENMOLCAS_MODE", mode)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match=message):
+        run_single_point(molecule, output, openmolcas_config(fake_openmolcas))
+    assert not (output / "metadata.json").exists()
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "CASSCF"}, {"basis": "def2-SVP"}, {"nprocs": 2},
+    {"multiplicity": 2}, {"charge": 2},
+])
+def test_openmolcas_invalid_settings(tmp_path, molecule, fake_openmolcas, overrides):
+    with pytest.raises(ValueError):
+        run_single_point(molecule, tmp_path / "run", openmolcas_config(fake_openmolcas, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+def test_openmolcas_cli(tmp_path, molecule, fake_openmolcas, capsys):
+    xyz = tmp_path / "h2.xyz"
+    write(xyz, molecule)
+    assert main(["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+                 "--engine", "openmolcas", "--executable", fake_openmolcas,
+                 "--method", "HF", "--basis", "STO-3G",
+                 "--charge", "0", "--multiplicity", "1"]) == 0
+    assert "Energy:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("method,expected", [
+    ("HF", -1.1167593075), ("PBE", -1.1520727937),
+    ("B3LYP", -1.1654184103),
+])
+def test_installed_openmolcas(tmp_path, method, expected):
+    program = os.environ.get("ASE_WORKFLOWS_OPENMOLCAS_EXECUTABLE")
+    if not program:
+        pytest.skip("Set ASE_WORKFLOWS_OPENMOLCAS_EXECUTABLE to run OpenMolcas integration tests")
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
+    result = run_single_point(atoms, tmp_path / "run with spaces", openmolcas_config(program, method=method))
+    assert result.energy_ev / Hartree == pytest.approx(expected, abs=1e-5)
+    assert json.loads(result.metadata.read_text())["openmolcas_version"]
+
+
+@pytest.mark.parametrize("basis,charge", [("3-21G", 0), ("6-31G", 2)])
+def test_installed_openmolcas_water(tmp_path, water, basis, charge):
+    program = os.environ.get("ASE_WORKFLOWS_OPENMOLCAS_EXECUTABLE")
+    if not program:
+        pytest.skip("Set ASE_WORKFLOWS_OPENMOLCAS_EXECUTABLE to run OpenMolcas integration tests")
+    result = run_single_point(water, tmp_path / "run", openmolcas_config(program, basis=basis, charge=charge))
+    assert result.energy_ev < 0
+    text = (result.output_dir / "openmolcas.log").read_text()
+    assert re.search(rf"Molecular charge\s+{charge}\.000\b", text)
+
+
+@pytest.fixture
 def fake_mopac(tmp_path):
     path = tmp_path / "fake mopac"
     script = """\
