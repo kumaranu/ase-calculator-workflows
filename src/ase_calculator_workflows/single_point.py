@@ -106,8 +106,8 @@ def _validate_positive_setting(config: SinglePointConfig, name: str) -> None:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas"):
-        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, mopac, or openmolcas.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton"):
+        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, mopac, openmolcas, or dalton.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -117,15 +117,16 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             raise ValueError(f"{name} must be an integer.")
     if config.multiplicity < 1 or config.nprocs < 1:
         raise ValueError("Multiplicity and nprocs must be positive.")
-    if config.engine == "openmolcas":
+    if config.engine in ("openmolcas", "dalton"):
+        engine_name = "OpenMolcas" if config.engine == "openmolcas" else "Dalton"
         if config.method.upper() not in ("HF", "PBE", "B3LYP"):
-            raise ValueError("OpenMolcas method must be HF, PBE, or B3LYP.")
+            raise ValueError(f"{engine_name} method must be HF, PBE, or B3LYP.")
         if config.basis.lower() not in ("sto-3g", "3-21g", "6-31g"):
-            raise ValueError("OpenMolcas basis must be STO-3G, 3-21G, or 6-31G.")
+            raise ValueError(f"{engine_name} basis must be STO-3G, 3-21G, or 6-31G.")
         if config.nprocs != 1 or config.multiplicity != 1:
-            raise ValueError("OpenMolcas currently supports only singlets with nprocs=1.")
+            raise ValueError(f"{engine_name} currently supports only singlets with nprocs=1.")
         if int(atoms.numbers.sum()) - config.charge <= 0:
-            raise ValueError("OpenMolcas requires a positive electron count.")
+            raise ValueError(f"{engine_name} requires a positive electron count.")
     if config.engine == "mopac":
         if config.method.upper() not in ("PM7", "PM6", "PM3", "AM1"):
             raise ValueError("MOPAC method must be PM7, PM6, PM3, or AM1.")
@@ -404,6 +405,8 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
         if shutil.which(str(define.with_name("dscf"))) is None:
             raise FileNotFoundError(f"Turbomole dscf executable not found alongside {define}.")
         return define
+    if config.engine == "dalton" and not re.fullmatch(r"[A-Za-z0-9_./-]+", str(Path(executable).resolve())):
+        raise ValueError("Dalton executable paths may contain only letters, digits, '/', '.', '_' and '-'.")
     return Path(executable).resolve()
 
 
@@ -436,6 +439,72 @@ def _settings(config: SinglePointConfig) -> dict:
         for name in ("castep_vacuum", "castep_cutoff"):
             del settings[name]
     return settings
+
+
+def _run_dalton(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
+    write(output / "geometry.xyz", atoms, format="xyz", fmt="% .17g")
+    symbols = atoms.get_chemical_symbols()
+    species = list(dict.fromkeys(symbols))
+    lines = [
+        "BASIS", config.basis.upper(), "ASE single-point calculation", "Molecular geometry",
+        f"Atomtypes={len(species)} Charge={config.charge} Nosymmetry Angstrom",
+    ]
+    for symbol in species:
+        indices = [index for index, value in enumerate(symbols) if value == symbol]
+        lines.append(f"Charge={int(atoms.numbers[indices[0]])}.0 Atoms={len(indices)}")
+        lines.extend(f"{symbol} " + " ".join(f"{value:.17g}" for value in atoms.positions[index])
+                     for index in indices)
+    (output / "calculation.mol").write_text("\n".join(lines) + "\n")
+    method = ".HF\n" if config.method.upper() == "HF" else f".DFT\n{config.method.upper()}\n"
+    (output / "calculation.dal").write_text(
+        "**DALTON INPUT\n.RUN WAVE FUNCTIONS\n**WAVE FUNCTIONS\n" + method + "**END OF DALTON INPUT\n"
+    )
+    log_path = output / "dalton-launcher.log"
+    result_path = output / "calculation.out"
+    env = os.environ.copy()
+    for name in ("DALTON_LAUNCHER", "DALTON_NUM_MPI_PROCS", "DALTON_NODELIST",
+                 "DALTON_USE_GLOBAL_SCRATCH", "OUTFIL"):
+        env.pop(name, None)
+    env["PATH"] = str(executable.parent) + os.pathsep + env.get("PATH", os.defpath)
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        env[name] = "1"
+    with log_path.open("w") as log:
+        try:
+            subprocess.run(
+                [str(executable), "-D", "-noappend", "-noarch", "-t", str(output / "scratch"),
+                 "-N", "1", "-omp", "1", "calculation"],
+                cwd=output, env=env, stdout=log, stderr=subprocess.STDOUT, check=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"Dalton failed; inspect {log_path}") from exc
+    if not result_path.is_file():
+        raise RuntimeError(f"Dalton did not produce output; inspect {log_path}")
+    text = result_path.read_text(errors="replace")
+    convergence = list(re.finditer(r"(?m)^@\s+Converged SCF energy, gradient:\s+(\S+)\s+\S+\s*$", text))
+    label = "HF" if config.method.upper() == "HF" else "DFT"
+    energies = list(re.finditer(rf"(?m)^@\s+Final {label} energy:\s+(\S+)\s*$", text))
+    termination = list(re.finditer(r"(?m)^\s*\|\s*End of Wave Function Section \(SIRIUS\)\s*\|\s*$", text))
+    if len(convergence) != 1:
+        raise RuntimeError(f"Dalton did not report SCF convergence; inspect {result_path}")
+    if (len(energies) != 1 or len(termination) != 1
+            or not convergence[0].end() < energies[0].start() < termination[0].start()
+            or not re.search(r"(?m)^\s*Total wall time used in DALTON:", text[termination[0].end():])):
+        raise RuntimeError(f"Dalton did not report one final energy and normal termination; inspect {result_path}")
+    try:
+        energy, converged_energy = (
+            float(match.group(1).replace("D", "E").replace("d", "e"))
+            for match in (energies[0], convergence[0])
+        )
+    except ValueError as exc:
+        raise RuntimeError(f"Dalton reported an invalid energy; inspect {result_path}") from exc
+    if not math.isfinite(energy) or not math.isfinite(converged_energy):
+        raise RuntimeError(f"Dalton did not return a finite energy; inspect {result_path}")
+    if not math.isclose(energy, converged_energy, rel_tol=0.0, abs_tol=1e-8):
+        raise RuntimeError(f"Dalton final and converged SCF energies differ; inspect {result_path}")
+    versions = re.findall(r"(?m)^\s*This is output from DALTON (?:release )?(\S+)", text)
+    if len(versions) != 1:
+        raise RuntimeError(f"Dalton did not report one version; inspect {result_path}")
+    return energy * Hartree, versions[0]
 
 
 def _run_openmolcas(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
@@ -1278,8 +1347,9 @@ def run_single_point(
     """Calculate an energy in eV; input atoms are not modified."""
     executable = _validate(atoms, config)
     output = Path(output_dir).resolve()
-    if config.engine == "nwchem" and not re.fullmatch(r"[A-Za-z0-9_./-]+", str(output)):
-        raise ValueError("NWChem output paths may contain only letters, digits, '/', '.', '_' and '-'.")
+    if config.engine in ("nwchem", "dalton") and not re.fullmatch(r"[A-Za-z0-9_./-]+", str(output)):
+        engine_name = "NWChem" if config.engine == "nwchem" else "Dalton"
+        raise ValueError(f"{engine_name} output paths may contain only letters, digits, '/', '.', '_' and '-'.")
     output.mkdir(parents=True, exist_ok=False)
     work = atoms.copy()
     python_result = None
@@ -1295,8 +1365,12 @@ def run_single_point(
     castep_version = None
     mopac_version = None
     openmolcas_version = None
+    dalton_version = None
     vasp_result = None
-    if config.engine == "openmolcas":
+    if config.engine == "dalton":
+        energy, dalton_version = _run_dalton(work, output, config, executable)
+        log = output / "calculation.out"
+    elif config.engine == "openmolcas":
         energy, openmolcas_version = _run_openmolcas(work, output, config, executable)
         log = output / "openmolcas.log"
     elif config.engine == "mopac":
@@ -1397,7 +1471,7 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas"):
+    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton"):
         write(output / "geometry.xyz", atoms, format="xyz")
     metadata = output / "metadata.json"
     metadata_data = {
@@ -1433,6 +1507,8 @@ def run_single_point(
         metadata_data["mopac_energy_quantity"] = "heat_of_formation"
     if openmolcas_version is not None:
         metadata_data["openmolcas_version"] = openmolcas_version
+    if dalton_version is not None:
+        metadata_data["dalton_version"] = dalton_version
     if vasp_result is not None:
         metadata_data["vasp_version"] = vasp_result["vasp_version"]
         metadata_data["vasp_pseudopotentials"] = vasp_result["pseudopotentials"]
