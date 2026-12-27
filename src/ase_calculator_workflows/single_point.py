@@ -66,6 +66,8 @@ class SinglePointConfig:
     abinit_cutoff: float | None = None
     abinit_pseudopotentials: dict[str, str] | None = None
     aims_species_dir: str | None = None
+    castep_vacuum: float | None = None
+    castep_cutoff: float | None = None
 
 
 @dataclass(frozen=True)
@@ -104,8 +106,8 @@ def _validate_positive_setting(config: SinglePointConfig, name: str) -> None:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims"):
-        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, or aims.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep"):
+        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, or castep.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -115,6 +117,16 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             raise ValueError(f"{name} must be an integer.")
     if config.multiplicity < 1 or config.nprocs < 1:
         raise ValueError("Multiplicity and nprocs must be positive.")
+    castep_options = (config.castep_vacuum, config.castep_cutoff)
+    if config.engine == "castep":
+        if config.method.upper() != "PBE" or config.basis.lower() != "plane-wave":
+            raise ValueError("CASTEP requires PBE and the 'plane-wave' basis.")
+        if config.nprocs != 1 or config.charge != 0 or config.multiplicity != 1:
+            raise ValueError("CASTEP currently supports only neutral singlets with nprocs=1.")
+        for name in ("castep_vacuum", "castep_cutoff"):
+            _validate_positive_setting(config, name)
+    elif any(value is not None for value in castep_options):
+        raise ValueError("CASTEP-specific options can only be used with the CASTEP engine.")
     if config.engine == "aims":
         if config.method.upper() != "PBE" or config.basis.lower() != "numeric":
             raise ValueError("FHI-aims requires PBE and the 'numeric' basis.")
@@ -333,18 +345,19 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
                 shifted - padding, relative, rtol=1e-12, atol=0)
                 or len(np.unique(shifted, axis=0)) != len(atoms)):
             raise ValueError("LAMMPS cell padding would lose coordinate precision.")
-    if config.engine == "abinit":
-        assert config.abinit_vacuum is not None
+    if config.engine in ("abinit", "castep"):
+        vacuum = config.abinit_vacuum if config.engine == "abinit" else config.castep_vacuum
+        assert vacuum is not None
         with np.errstate(over="ignore", invalid="ignore"):
             relative = atoms.positions - np.min(atoms.positions, axis=0)
-            shifted = relative + config.abinit_vacuum
-            cell = np.ptp(atoms.positions, axis=0) + 2 * config.abinit_vacuum
+            shifted = relative + vacuum
+            cell = np.ptp(atoms.positions, axis=0) + 2 * vacuum
         if not np.isfinite(cell).all() or not np.isfinite(shifted).all():
-            raise ValueError("ABINIT cell dimensions and positions must be finite.")
+            raise ValueError(f"{config.engine.upper()} cell dimensions and positions must be finite.")
         if (not np.all(shifted < cell) or not np.allclose(
-                shifted - config.abinit_vacuum, relative, rtol=1e-12, atol=0)
+                shifted - vacuum, relative, rtol=1e-12, atol=0)
                 or len(np.unique(shifted, axis=0)) != len(np.unique(relative, axis=0))):
-            raise ValueError("ABINIT cell padding would lose coordinate precision.")
+            raise ValueError(f"{config.engine.upper()} cell padding would lose coordinate precision.")
     if config.engine in ("cp2k", "vasp", "gpaw", "espresso", "abinit"):
         vacuum = {
             "cp2k": config.cp2k_vacuum,
@@ -403,7 +416,85 @@ def _settings(config: SinglePointConfig) -> dict:
             del settings[name]
     if config.engine != "aims":
         del settings["aims_species_dir"]
+    if config.engine != "castep":
+        for name in ("castep_vacuum", "castep_cutoff"):
+            del settings[name]
     return settings
+
+
+def _run_castep(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
+    assert config.castep_vacuum is not None and config.castep_cutoff is not None
+    write(output / "geometry.xyz", atoms, format="xyz")
+    cell = np.ptp(atoms.positions, axis=0) + 2 * config.castep_vacuum
+    positions = atoms.positions - np.min(atoms.positions, axis=0) + config.castep_vacuum
+    lattice = "\n".join(" ".join(f"{value:.17g}" for value in row) for row in np.diag(cell))
+    coordinates = "\n".join(
+        f"{symbol} " + " ".join(f"{value:.17g}" for value in position)
+        for symbol, position in zip(atoms.get_chemical_symbols(), positions)
+    )
+    (output / "calculation.cell").write_text(
+        f"%block lattice_cart\nang\n{lattice}\n%endblock lattice_cart\n"
+        f"%block positions_abs\nang\n{coordinates}\n%endblock positions_abs\n"
+        "%block species_pot\nC19\n%endblock species_pot\n"
+        "kpoint_mp_grid : 1 1 1\nkpoint_mp_offset : 0 0 0\n"
+    )
+    (output / "calculation.param").write_text(
+        f"task : energy\nxc_functional : PBE\ncut_off_energy : {config.castep_cutoff:.17g} eV\n"
+        "spin_polarized : false\nfix_occupancy : true\n"
+        "elec_energy_tol : 1e-5 eV\nelec_convergence_win : 3\nmax_scf_cycles : 100\n"
+    )
+    log_path = output / "castep.log"
+    result_path = output / "calculation.castep"
+    env = os.environ.copy()
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        env[name] = "1"
+    with log_path.open("w") as log:
+        try:
+            subprocess.run([str(executable), "calculation"], cwd=output, env=env,
+                           stdout=log, stderr=subprocess.STDOUT, check=True)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"CASTEP failed; inspect {log_path} and {result_path}") from exc
+    try:
+        text = result_path.read_text(errors="replace")
+    except OSError as exc:
+        raise RuntimeError(f"CASTEP did not produce output; inspect {log_path}") from exc
+    completion = list(re.finditer(r"(?m)^\s*Finalisation time\s*=", text))
+    if len(completion) != 1:
+        raise RuntimeError(f"CASTEP did not report normal completion; inspect {result_path}")
+    if "SCF cycles performed but system has not reached the groundstate" in text:
+        raise RuntimeError(f"CASTEP did not converge its SCF; inspect {result_path}")
+    loops = list(re.finditer(r"(?m)^.*SCF loop\s+Energy.*<-- SCF\s*$", text))
+    energies = list(re.finditer(r"(?m)^\s*Final energy(?:,\s*E)?\s*=\s*(\S+)\s+eV\s*$", text))
+    if (len(loops) != 1 or len(energies) != 1
+            or not loops[0].end() < energies[0].start() < completion[0].start()):
+        raise RuntimeError(f"CASTEP did not report one SCF and final energy; inspect {result_path}")
+    rows = re.findall(r"(?m)^\s*(\d+)\s+(.+?)\s*<-- SCF\s*$", text[loops[0].end():energies[0].start()])
+    try:
+        steps = [int(step) for step, _ in rows]
+        gains = [float(row.split()[-2].replace("D", "E").replace("d", "e")) for _, row in rows]
+        energy = float(energies[0].group(1).replace("D", "E").replace("d", "e"))
+    except (ValueError, IndexError) as exc:
+        raise RuntimeError(f"CASTEP reported invalid SCF data; inspect {result_path}") from exc
+    if (len(gains) < 3 or steps[-3:] != list(range(steps[-1] - 2, steps[-1] + 1))
+            or any(not math.isfinite(gain) for gain in gains[-2:])):
+        raise RuntimeError(f"CASTEP did not converge its SCF energy; inspect {result_path}")
+    changes = (0.0, gains[-1], gains[-1] + gains[-2])
+    if max(changes) - min(changes) >= 1e-5:
+        raise RuntimeError(f"CASTEP did not converge its SCF energy; inspect {result_path}")
+    if not math.isfinite(energy):
+        raise RuntimeError(f"CASTEP did not return a finite energy; inspect {result_path}")
+    versions = re.findall(r"(?im)^.*Welcome to .*?CASTEP version\s+(\S+)", text)
+    electrons = re.findall(r"(?im)^\s*number of\s+electrons\s*:\s*(\S+)", text)
+    try:
+        count = float(electrons[0]) if len(electrons) == 1 else float("nan")
+    except ValueError as exc:
+        raise RuntimeError(f"CASTEP reported invalid electron count; inspect {result_path}") from exc
+    if (not math.isfinite(count) or count <= 0 or not count.is_integer() or int(count) % 2
+            or "treating system as non-spin-polarized" not in text):
+        raise RuntimeError(f"CASTEP did not report an even, non-spin-polarized electron count; inspect {result_path}")
+    if len(versions) != 1:
+        raise RuntimeError(f"CASTEP did not report one version; inspect {result_path}")
+    return energy, versions[0]
 
 
 def _run_aims(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
@@ -1071,8 +1162,12 @@ def run_single_point(
     gamess_version = None
     abinit_version = None
     aims_version = None
+    castep_version = None
     vasp_result = None
-    if config.engine == "aims":
+    if config.engine == "castep":
+        energy, castep_version = _run_castep(work, output, config, executable)
+        log = output / "calculation.castep"
+    elif config.engine == "aims":
         energy, aims_version = _run_aims(work, output, config, executable)
         log = output / "aims.out"
     elif config.engine == "abinit":
@@ -1164,7 +1259,7 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims"):
+    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep"):
         write(output / "geometry.xyz", atoms, format="xyz")
     metadata = output / "metadata.json"
     metadata_data = {
@@ -1193,6 +1288,8 @@ def run_single_point(
         metadata_data["abinit_version"] = abinit_version
     if aims_version is not None:
         metadata_data["aims_version"] = aims_version
+    if castep_version is not None:
+        metadata_data["castep_version"] = castep_version
     if vasp_result is not None:
         metadata_data["vasp_version"] = vasp_result["vasp_version"]
         metadata_data["vasp_pseudopotentials"] = vasp_result["pseudopotentials"]
