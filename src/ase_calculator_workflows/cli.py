@@ -15,7 +15,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run an isolated-system single-point calculation.")
     parser.add_argument("--geometry", required=True, help="Single geometry in an ASE-supported format")
     parser.add_argument("--output", required=True, help="New output directory")
-    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso"))
+    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb"))
     parser.add_argument("--executable", required=True, help="Engine executable, or Python interpreter for Psi4/PySCF/GPAW")
     parser.add_argument("--method", required=True, help="Engine-specific method, e.g. B3LYP")
     parser.add_argument("--basis", required=True, help="Engine-specific basis, e.g. def2-SVP")
@@ -35,11 +35,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--espresso-ecutrho", type=float, help="Quantum ESPRESSO charge-density cutoff in Ry")
     parser.add_argument("--espresso-pseudopotential", nargs=2, action="append", metavar=("ELEMENT", "UPF"),
                         help="Element and UPF path; repeat once for each element")
+    parser.add_argument("--dftb-slako-dir", help="Directory containing DFTB+ ELEMENT-ELEMENT.skf files")
+    parser.add_argument("--dftb-angular-momentum", nargs=2, action="append", metavar=("ELEMENT", "SHELL"),
+                        help="Maximum angular momentum (s, p, d, or f) for each element")
     args = parser.parse_args(argv)
     try:
         pseudos = args.espresso_pseudopotential
         if pseudos is not None and len(dict(pseudos)) != len(pseudos):
             raise ValueError("Specify each Quantum ESPRESSO element only once.")
+        angular = args.dftb_angular_momentum
+        if angular is not None and len(dict(angular)) != len(angular):
+            raise ValueError("Specify each DFTB+ element only once.")
         config = SinglePointConfig(
             args.engine, args.method, args.basis, args.charge,
             args.multiplicity, args.executable, args.nprocs,
@@ -51,6 +57,8 @@ def main(argv: list[str] | None = None) -> int:
             espresso_vacuum=args.espresso_vacuum, espresso_ecutwfc=args.espresso_ecutwfc,
             espresso_ecutrho=args.espresso_ecutrho,
             espresso_pseudopotentials=dict(pseudos) if pseudos is not None else None,
+            dftb_slako_dir=args.dftb_slako_dir,
+            dftb_max_angular_momentum=dict(angular) if angular is not None else None,
         )
         result = run_single_point(read_geometry(args.geometry), args.output, config)
     except (ValueError, OSError, RuntimeError, CalculatorError, CalledProcessError) as exc:
