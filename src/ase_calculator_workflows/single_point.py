@@ -1,4 +1,4 @@
-"""Run single-point electronic-structure calculations with ASE geometries."""
+"""Run single-point calculations with ASE geometries."""
 
 from __future__ import annotations
 
@@ -51,6 +51,9 @@ class SinglePointConfig:
     espresso_pseudopotentials: dict[str, str] | None = None
     dftb_slako_dir: str | None = None
     dftb_max_angular_momentum: dict[str, str] | None = None
+    lammps_epsilon: float | None = None
+    lammps_sigma: float | None = None
+    lammps_cutoff: float | None = None
 
 
 @dataclass(frozen=True)
@@ -89,8 +92,8 @@ def _validate_positive_setting(config: SinglePointConfig, name: str) -> None:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem"):
-        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, or qchem.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps"):
+        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, or lammps.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -211,12 +214,41 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
                     raise ValueError(f"DFTB+ Slater-Koster file is missing: {path}")
     elif any(value is not None for value in dftb_options):
         raise ValueError("DFTB+-specific options can only be used with the DFTB+ engine.")
+    lammps_options = (config.lammps_epsilon, config.lammps_sigma, config.lammps_cutoff)
+    if config.engine == "lammps":
+        if config.method.lower() != "lj" or config.basis.lower() != "none":
+            raise ValueError("LAMMPS requires method 'LJ' and basis 'none'.")
+        if config.charge != 0 or config.multiplicity != 1:
+            raise ValueError("LAMMPS Lennard-Jones requires charge 0 and multiplicity 1.")
+        if config.nprocs != 1:
+            raise ValueError("LAMMPS currently supports only nprocs=1.")
+        for name in ("lammps_epsilon", "lammps_sigma", "lammps_cutoff"):
+            _validate_positive_setting(config, name)
+    elif any(value is not None for value in lammps_options):
+        raise ValueError("LAMMPS-specific options can only be used with the LAMMPS engine.")
     if len(atoms) == 0 or np.any(atoms.numbers <= 0):
         raise ValueError("A geometry with real atoms is required.")
     if atoms.pbc.any() or atoms.constraints:
         raise ValueError("Only non-periodic, unconstrained geometries are supported.")
     if not np.isfinite(atoms.positions).all():
         raise ValueError("Atomic coordinates must be finite.")
+    if config.engine == "lammps":
+        if len(set(atoms.get_chemical_symbols())) != 1:
+            raise ValueError("LAMMPS Lennard-Jones requires a single element.")
+        if len(np.unique(atoms.positions, axis=0)) != len(atoms):
+            raise ValueError("LAMMPS Lennard-Jones atoms must not overlap.")
+        assert config.lammps_cutoff is not None
+        with np.errstate(over="ignore", invalid="ignore"):
+            padding = config.lammps_cutoff + 1.0
+            relative = atoms.positions - np.min(atoms.positions, axis=0)
+            shifted = relative + padding
+            cell = np.ptp(atoms.positions, axis=0) + 2 * padding
+        if not np.isfinite(cell).all():
+            raise ValueError("LAMMPS cell dimensions must be finite.")
+        if (not np.all(shifted < cell) or not np.allclose(
+                shifted - padding, relative, rtol=1e-12, atol=0)
+                or len(np.unique(shifted, axis=0)) != len(atoms)):
+            raise ValueError("LAMMPS cell padding would lose coordinate precision.")
     if config.engine in ("cp2k", "vasp", "gpaw", "espresso"):
         vacuum = {
             "cp2k": config.cp2k_vacuum,
@@ -229,10 +261,11 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             cell = np.ptp(atoms.positions, axis=0) + 2 * float(vacuum)
         if not np.isfinite(cell).all():
             raise ValueError(f"{config.engine.upper()} cell dimensions must be finite.")
-    electrons = int(atoms.numbers.sum()) - config.charge
-    unpaired = config.multiplicity - 1
-    if electrons < 0 or unpaired > electrons or (electrons - unpaired) % 2:
-        raise ValueError("Charge and multiplicity are inconsistent with the electron count.")
+    if config.engine != "lammps":
+        electrons = int(atoms.numbers.sum()) - config.charge
+        unpaired = config.multiplicity - 1
+        if electrons < 0 or unpaired > electrons or (electrons - unpaired) % 2:
+            raise ValueError("Charge and multiplicity are inconsistent with the electron count.")
     executable = shutil.which(config.executable)
     if executable is None:
         raise FileNotFoundError(f"Executable not found or not executable: {config.executable}")
@@ -258,7 +291,59 @@ def _settings(config: SinglePointConfig) -> dict:
     if config.engine != "dftb":
         for name in ("dftb_slako_dir", "dftb_max_angular_momentum"):
             del settings[name]
+    if config.engine != "lammps":
+        for name in ("lammps_epsilon", "lammps_sigma", "lammps_cutoff"):
+            del settings[name]
     return settings
+
+
+def _run_lammps(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
+    assert config.lammps_epsilon is not None
+    assert config.lammps_sigma is not None
+    assert config.lammps_cutoff is not None
+    write(output / "geometry.xyz", atoms, format="xyz")
+    work = atoms.copy()
+    padding = config.lammps_cutoff + 1.0
+    work.positions = atoms.positions - np.min(atoms.positions, axis=0) + padding
+    work.set_cell(np.ptp(atoms.positions, axis=0) + 2 * padding)
+    write(output / "lammps.data", work, format="lammps-data", atom_style="atomic", units="metal")
+    (output / "lammps.in").write_text(
+        "units metal\natom_style atomic\nboundary f f f\nread_data lammps.data\n"
+        "mass 1 1.0\n"
+        f"pair_style lj/cut {config.lammps_cutoff:.17g}\n"
+        f"pair_coeff 1 1 {config.lammps_epsilon:.17g} {config.lammps_sigma:.17g}\n"
+        "pair_modify shift no tail no\n"
+        "thermo_style custom step pe\nthermo_modify norm no\nthermo 1\nrun 0\n"
+        'print "ASE_WORKFLOWS_ENERGY $(pe:%.17g)"\n'
+    )
+    log_path = output / "lammps.log"
+    env = os.environ.copy()
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        env[name] = "1"
+    with log_path.open("w") as log:
+        try:
+            subprocess.run(
+                [str(executable), "-in", "lammps.in", "-log", "none"],
+                cwd=output, env=env, stdout=log, stderr=subprocess.STDOUT, check=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"LAMMPS failed; inspect {log_path}") from exc
+    text = log_path.read_text(errors="replace")
+    if "Total wall time:" not in text:
+        raise RuntimeError(f"LAMMPS did not report normal completion; inspect {log_path}")
+    energies = re.findall(r"(?m)^ASE_WORKFLOWS_ENERGY\s+(\S+)\s*$", text)
+    if len(energies) != 1:
+        raise RuntimeError(f"LAMMPS did not report one potential energy; inspect {log_path}")
+    try:
+        energy = float(energies[0])
+    except ValueError as exc:
+        raise RuntimeError(f"LAMMPS reported an invalid energy; inspect {log_path}") from exc
+    if not math.isfinite(energy):
+        raise RuntimeError(f"LAMMPS did not return a finite energy; inspect {log_path}")
+    versions = re.findall(r"(?m)^LAMMPS \(([^()\r\n]+)\)", text)
+    if len(versions) != 1:
+        raise RuntimeError(f"LAMMPS did not report one version; inspect {log_path}")
+    return energy, versions[0]
 
 
 def _run_qchem(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
@@ -670,8 +755,12 @@ def run_single_point(
     espresso_version = None
     dftb_version = None
     qchem_version = None
+    lammps_version = None
     vasp_result = None
-    if config.engine == "qchem":
+    if config.engine == "lammps":
+        energy, lammps_version = _run_lammps(work, output, config, executable)
+        log = output / "lammps.log"
+    elif config.engine == "qchem":
         energy, qchem_version = _run_qchem(work, output, config, executable)
         log = output / "qchem.out"
     elif config.engine == "espresso":
@@ -748,7 +837,7 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem"):
+    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps"):
         write(output / "geometry.xyz", atoms, format="xyz")
     metadata = output / "metadata.json"
     metadata_data = {
@@ -769,6 +858,8 @@ def run_single_point(
         metadata_data["dftb_version"] = dftb_version
     if qchem_version is not None:
         metadata_data["qchem_version"] = qchem_version
+    if lammps_version is not None:
+        metadata_data["lammps_version"] = lammps_version
     if vasp_result is not None:
         metadata_data["vasp_version"] = vasp_result["vasp_version"]
         metadata_data["vasp_pseudopotentials"] = vasp_result["pseudopotentials"]
