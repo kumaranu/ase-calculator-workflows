@@ -21,6 +21,7 @@ from ase import Atoms
 from ase.calculators.gaussian import Gaussian
 from ase.calculators.nwchem import NWChem
 from ase.calculators.orca import ORCA, OrcaProfile
+from ase.calculators.turbomole.parameters import TurbomoleParameters
 from ase.io import read, write
 from ase.units import Hartree, Rydberg
 
@@ -92,8 +93,8 @@ def _validate_positive_setting(config: SinglePointConfig, name: str) -> None:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps"):
-        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, or lammps.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole"):
+        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, or turbomole.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -103,6 +104,13 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             raise ValueError(f"{name} must be an integer.")
     if config.multiplicity < 1 or config.nprocs < 1:
         raise ValueError("Multiplicity and nprocs must be positive.")
+    if config.engine == "turbomole":
+        if config.nprocs != 1:
+            raise ValueError("Turbomole currently supports only nprocs=1.")
+        if config.method.upper() not in ("HF", "PBE", "B3LYP"):
+            raise ValueError("Turbomole method must be HF, PBE, or B3LYP.")
+        if config.multiplicity not in (1, 2):
+            raise ValueError("Turbomole currently supports only singlets and doublets.")
     if config.engine == "nwchem":
         if config.nprocs != 1:
             raise ValueError("NWChem currently supports only nprocs=1.")
@@ -271,6 +279,13 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
         raise FileNotFoundError(f"Executable not found or not executable: {config.executable}")
     if config.engine in ("psi4", "pyscf", "gpaw"):
         return Path(executable).absolute()
+    if config.engine == "turbomole":
+        define = Path(executable).absolute()
+        if define.name != "define":
+            raise ValueError("Turbomole executable must be the path to define.")
+        if shutil.which(str(define.with_name("dscf"))) is None:
+            raise FileNotFoundError(f"Turbomole dscf executable not found alongside {define}.")
+        return define
     return Path(executable).resolve()
 
 
@@ -295,6 +310,54 @@ def _settings(config: SinglePointConfig) -> dict:
         for name in ("lammps_epsilon", "lammps_sigma", "lammps_cutoff"):
             del settings[name]
     return settings
+
+
+def _run_turbomole(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> float:
+    method = config.method.upper()
+    params = TurbomoleParameters(**{
+        "basis set name": config.basis,
+        "total charge": config.charge,
+        "multiplicity": config.multiplicity,
+        "uhf": config.multiplicity > 1,
+        "use dft": method != "HF",
+        "density functional": {"HF": None, "PBE": "pbe", "B3LYP": "b3-lyp"}[method],
+    })
+    params.verify()
+    define_input = params.get_define_str(len(atoms))
+    write(output / "geometry.xyz", atoms, format="xyz")
+    write(output / "coord", atoms, format="turbomole")
+    (output / "define.in").write_text(define_input)
+    env = os.environ.copy()
+    env["PATH"] = str(executable.parent) + os.pathsep + env.get("PATH", "")
+    env.pop("PARA_ARCH", None)
+    env.pop("PARNODES", None)
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        env[name] = "1"
+    for program, input_text in ((executable, define_input), (executable.with_name("dscf"), "")):
+        log_path = output / f"{program.name}.log"
+        with log_path.open("w") as log:
+            result = subprocess.run(
+                [str(program)], input=input_text, cwd=output, env=env,
+                stdout=log, stderr=subprocess.PIPE, text=True, check=False,
+            )
+            log.write("\n" + result.stderr)
+        if result.returncode or "abnormally" in result.stderr or "ended normally" not in result.stderr:
+            raise RuntimeError(f"Turbomole {program.name} failed; inspect {log_path}")
+    if (output / "dscf_problem").exists():
+        raise RuntimeError(f"Turbomole SCF failed to converge; inspect {output / 'dscf.log'}")
+    energy_path = output / "energy"
+    try:
+        lines = energy_path.read_text().splitlines()
+        if not lines or not lines[0].strip().startswith("$energy"):
+            raise ValueError("Missing energy data group")
+        end = next(i for i, line in enumerate(lines) if line.strip() == "$end")
+        rows = [line.split() for line in lines[1:end] if line.strip()]
+        energy = float(rows[-1][1].replace("D", "E").replace("d", "e"))
+    except (OSError, IndexError, ValueError, StopIteration) as exc:
+        raise RuntimeError(f"Cannot read Turbomole energy; inspect {energy_path}") from exc
+    if not math.isfinite(energy):
+        raise RuntimeError(f"Turbomole did not return a finite energy; inspect {energy_path}")
+    return energy * Hartree
 
 
 def _run_lammps(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
@@ -757,7 +820,10 @@ def run_single_point(
     qchem_version = None
     lammps_version = None
     vasp_result = None
-    if config.engine == "lammps":
+    if config.engine == "turbomole":
+        energy = _run_turbomole(work, output, config, executable)
+        log = output / "dscf.log"
+    elif config.engine == "lammps":
         energy, lammps_version = _run_lammps(work, output, config, executable)
         log = output / "lammps.log"
     elif config.engine == "qchem":
@@ -837,7 +903,7 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps"):
+    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole"):
         write(output / "geometry.xyz", atoms, format="xyz")
     metadata = output / "metadata.json"
     metadata_data = {

@@ -2,7 +2,8 @@
 
 A standalone Python API and CLI for **single-point energies** using ASE
 geometries. The electronic-structure engines are Gaussian, ORCA, NWChem, Psi4,
-PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, and Q-Chem. LAMMPS
+PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, and
+Turbomole. LAMMPS
 supports a classical Lennard-Jones model for single-element atomic clusters.
 This is separate from the docking website and can be integrated later. Other
 calculators and workflows are not yet implemented.
@@ -48,6 +49,7 @@ VASP_PP_PATH=/path/to/vasp/potentials ASE_WORKFLOWS_VASP_EXECUTABLE=/path/to/vas
 ASE_WORKFLOWS_ESPRESSO_EXECUTABLE=/path/to/pw.x ASE_WORKFLOWS_ESPRESSO_PSEUDOS=/path/to/upfs python -m pytest
 ASE_WORKFLOWS_DFTB_EXECUTABLE=/path/to/dftb+ ASE_WORKFLOWS_DFTB_SLAKO_DIR=/path/to/mio-1-1 python -m pytest
 ASE_WORKFLOWS_QCHEM_EXECUTABLE=/path/to/qchem python -m pytest
+ASE_WORKFLOWS_TURBOMOLE_DEFINE=/path/to/define python -m pytest
 ASE_WORKFLOWS_LAMMPS_EXECUTABLE=/path/to/lmp python -m pytest
 ```
 
@@ -119,6 +121,10 @@ ase-single-point --geometry water.xyz --output water-qchem \
   --engine qchem --executable /path/to/qchem --method B3LYP --basis 6-31G \
   --charge 0 --multiplicity 1 --nprocs 1
 
+ase-single-point --geometry water.xyz --output water-turbomole \
+  --engine turbomole --executable /path/to/define --method PBE --basis def2-SVP \
+  --charge 0 --multiplicity 1 --nprocs 1
+
 ase-single-point --geometry argon.xyz --output argon-lammps \
   --engine lammps --executable /path/to/lmp --method LJ --basis none \
   --lammps-epsilon 0.0103 --lammps-sigma 3.4 --lammps-cutoff 8.5 \
@@ -144,6 +150,17 @@ are ignored. `nprocs` controls Q-Chem's OpenMP threads; MPI is not launched.
 The workflow requests a single-point calculation and sets `SYM_IGNORE`;
 other numerical settings use Q-Chem defaults and local configuration. Use
 Q-Chem directly for custom basis sets, other methods, or additional settings.
+
+Turbomole requires a separately licensed and configured installation. Set
+`TURBODIR` and make its programs and scripts available on `PATH`; pass the path
+to `define` as the executable, with `dscf` in the same directory. This workflow
+uses ASE's `define` input generation and serial `dscf`, and supports HF, PBE,
+and B3LYP with a Turbomole basis-library name. It supports singlets and
+doublets, using restricted and unrestricted references respectively; the
+unrestricted calculation can have spin contamination. It disables parallel
+settings and requires `nprocs=1`. Initial atomic charges and magnetic moments
+are ignored. Numerical settings use ASE's Turbomole defaults and the local
+installation. Use Turbomole directly for other methods and settings.
 
 LAMMPS supports a classical, nonperiodic Lennard-Jones `lj/cut` single-point
 energy for neutral, single-element atomic clusters. Set the method to `LJ`,
@@ -287,6 +304,8 @@ copies the required parameter files into `slakos/`; metadata records its
 version. Handle and cite the copied parameters according to their licenses.
 Q-Chem writes `qchem.in`, `qchem.out`, and `qchem-launcher.log`; metadata
 records its version.
+Turbomole writes `define.in`, `define.log`, `dscf.log`, `coord`, `control`,
+and `energy`, among its other input and output files.
 LAMMPS writes `lammps.in`, `lammps.data`, and `lammps.log`; metadata records
 its version.
 VASP writes its inputs, `OUTCAR`, `vasprun.xml`, `vasp.out`, and a worker log;
@@ -295,7 +314,7 @@ pseudopotential paths. Its output includes a `POTCAR` assembled from your
 licensed files; handle and share it according to your VASP license.
 The engine may create additional files. Metadata is written last; failure can
 leave a partial directory without metadata. Gaussian and ORCA must report
-normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, and LAMMPS; NWChem must report its timing
+normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, and LAMMPS; NWChem must report its timing
 marker, and the Psi4, PySCF, and GPAW Python calls must return successfully. PySCF,
 CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, and Q-Chem must also converge their SCF calculations. All engines must return a
 finite energy, but these checks do not establish scientific validity. Check
