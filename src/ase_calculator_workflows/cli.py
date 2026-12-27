@@ -15,7 +15,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run an isolated-system single-point calculation.")
     parser.add_argument("--geometry", required=True, help="Single geometry in an ASE-supported format")
     parser.add_argument("--output", required=True, help="New output directory")
-    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem"))
+    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps"))
     parser.add_argument("--executable", required=True, help="Engine executable, or Python interpreter for Psi4/PySCF/GPAW")
     parser.add_argument("--method", required=True, help="Engine-specific method, e.g. B3LYP")
     parser.add_argument("--basis", required=True, help="Engine-specific basis, e.g. def2-SVP")
@@ -38,6 +38,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dftb-slako-dir", help="Directory containing DFTB+ ELEMENT-ELEMENT.skf files")
     parser.add_argument("--dftb-angular-momentum", nargs=2, action="append", metavar=("ELEMENT", "SHELL"),
                         help="Maximum angular momentum (s, p, d, or f) for each element")
+    parser.add_argument("--lammps-epsilon", type=float, help="Lennard-Jones well depth in eV")
+    parser.add_argument("--lammps-sigma", type=float, help="Lennard-Jones zero-crossing distance in Angstrom")
+    parser.add_argument("--lammps-cutoff", type=float, help="Lennard-Jones cutoff distance in Angstrom")
     args = parser.parse_args(argv)
     try:
         pseudos = args.espresso_pseudopotential
@@ -59,6 +62,8 @@ def main(argv: list[str] | None = None) -> int:
             espresso_pseudopotentials=dict(pseudos) if pseudos is not None else None,
             dftb_slako_dir=args.dftb_slako_dir,
             dftb_max_angular_momentum=dict(angular) if angular is not None else None,
+            lammps_epsilon=args.lammps_epsilon, lammps_sigma=args.lammps_sigma,
+            lammps_cutoff=args.lammps_cutoff,
         )
         result = run_single_point(read_geometry(args.geometry), args.output, config)
     except (ValueError, OSError, RuntimeError, CalculatorError, CalledProcessError) as exc:

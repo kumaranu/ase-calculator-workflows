@@ -335,6 +335,32 @@ if mode != "missing-termination":
 Path(sys.argv[-1]).write_text("\\n".join(lines) + "\\n")
 """
 
+FAKE_LAMMPS = """\
+import json
+import os
+from pathlib import Path
+import sys
+
+mode = os.environ.get("FAKE_LAMMPS_MODE", "")
+Path("arguments.json").write_text(json.dumps({
+    "args": sys.argv[1:],
+    "threads": [os.environ.get(name) for name in
+                ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
+}))
+if mode == "failure":
+    print("simulated failure", file=sys.stderr)
+    sys.exit(7)
+if mode != "missing-version":
+    print("LAMMPS (22 Jul 2025 - Update 6)")
+energy = "nan" if mode == "nan" else "invalid" if mode == "invalid" else "-0.012345"
+if mode != "missing-energy":
+    print(f"ASE_WORKFLOWS_ENERGY {energy}")
+if mode == "duplicate-energy":
+    print(f"ASE_WORKFLOWS_ENERGY {energy}")
+if mode != "missing-completion":
+    print("Total wall time: 0:00:00")
+"""
+
 FAKE_VASP = """\
 import json
 import os
@@ -442,6 +468,14 @@ def fake_cp2k(tmp_path):
 def fake_qchem(tmp_path):
     path = tmp_path / "fake qchem"
     path.write_text(f"#!{sys.executable}\n" + FAKE_QCHEM)
+    path.chmod(0o755)
+    return str(path)
+
+
+@pytest.fixture
+def fake_lammps(tmp_path):
+    path = tmp_path / "fake lammps"
+    path.write_text(f"#!{sys.executable}\n" + FAKE_LAMMPS)
     path.chmod(0o755)
     return str(path)
 
@@ -1645,6 +1679,7 @@ def test_qchem_single_point(tmp_path, water, fake_qchem, monkeypatch, method, ch
     assert metadata["qchem_version"] == "6.2"
     assert metadata["settings"]["engine"] == "qchem"
     assert "espresso_vacuum" not in metadata["settings"]
+    assert "lammps_epsilon" not in metadata["settings"]
     assert read_geometry(result.output_dir / "geometry.xyz").positions == pytest.approx(original, abs=1e-8)
     assert water.positions == pytest.approx(original)
     assert water.get_initial_magnetic_moments().tolist() == [2, -1, -1]
@@ -1684,6 +1719,128 @@ def test_qchem_cli(tmp_path, fake_qchem, capsys):
             "--basis", "STO-3G", "--charge", "0", "--multiplicity", "1"]
     assert main(args) == 0
     assert "Energy:" in capsys.readouterr().out
+
+
+def lammps_config(program, **overrides):
+    values = dict(method="LJ", basis="none", nprocs=1,
+                  lammps_epsilon=0.0103, lammps_sigma=3.4, lammps_cutoff=8.5)
+    values.update(overrides)
+    return config("lammps", program, **values)
+
+
+@pytest.mark.parametrize("symbols,positions", [
+    ("Na", [[0, 0, 0]]),
+    ("Ar3", [[2.3, -3.2, 1.1], [6.1, -3.2, 1.1], [2.3, 1.3, 1.1]]),
+])
+def test_lammps_single_point(tmp_path, fake_lammps, monkeypatch, symbols, positions):
+    atoms = Atoms(symbols, positions=positions)
+    original = atoms.positions.copy()
+    atoms.set_initial_charges([0.3] * len(atoms))
+    atoms.set_initial_magnetic_moments([1] * len(atoms))
+    monkeypatch.setenv("OMP_NUM_THREADS", "97")
+    result = run_single_point(atoms, tmp_path / "run with spaces", lammps_config(fake_lammps))
+    script = (result.output_dir / "lammps.in").read_text()
+    assert "units metal" in script and "boundary f f f" in script
+    assert "pair_style lj/cut 8.5" in script
+    assert "pair_coeff 1 1 " in script and "pair_modify shift no tail no" in script
+    assert "thermo_modify norm no" in script and "run 0" in script
+    recorded = read(result.output_dir / "lammps.data", format="lammps-data", atom_style="atomic")
+    assert recorded.positions - recorded.positions[0] == pytest.approx(
+        atoms.positions - atoms.positions[0], abs=1e-12
+    )
+    assert json.loads((result.output_dir / "arguments.json").read_text()) == {
+        "args": ["-in", "lammps.in", "-log", "none"], "threads": ["1"] * 3,
+    }
+    assert os.environ["OMP_NUM_THREADS"] == "97"
+    assert result.energy_ev == pytest.approx(-0.012345)
+    metadata = json.loads(result.metadata.read_text())
+    assert metadata["lammps_version"] == "22 Jul 2025 - Update 6"
+    assert metadata["settings"]["lammps_epsilon"] == 0.0103
+    assert "espresso_vacuum" not in metadata["settings"]
+    assert atoms.positions == pytest.approx(original)
+    assert atoms.get_initial_charges().tolist() == [0.3] * len(atoms)
+    assert atoms.get_initial_magnetic_moments().tolist() == [1] * len(atoms)
+    assert atoms.calc is None
+
+
+@pytest.mark.parametrize("mode,message", [
+    ("failure", "failed"), ("missing-version", "version"),
+    ("missing-completion", "completion"), ("missing-energy", "one potential energy"),
+    ("duplicate-energy", "one potential energy"), ("invalid", "invalid energy"),
+    ("nan", "finite energy"),
+])
+def test_lammps_failures_are_reported(tmp_path, fake_lammps, monkeypatch, mode, message):
+    monkeypatch.setenv("FAKE_LAMMPS_MODE", mode)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match=message):
+        run_single_point(Atoms("Ar"), output, lammps_config(fake_lammps))
+    assert not (output / "metadata.json").exists()
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "EAM"}, {"basis": "STO-3G"}, {"charge": 1}, {"multiplicity": 2},
+    {"nprocs": 2}, {"lammps_epsilon": None}, {"lammps_sigma": 0},
+    {"lammps_cutoff": -1}, {"lammps_epsilon": True}, {"lammps_sigma": float("nan")},
+    {"lammps_cutoff": float("inf")}, {"lammps_cutoff": 1e308},
+])
+def test_lammps_invalid_settings_are_rejected(tmp_path, fake_lammps, overrides):
+    with pytest.raises(ValueError):
+        run_single_point(Atoms("Ar"), tmp_path / "run", lammps_config(fake_lammps, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+@pytest.mark.parametrize("atoms,overrides,message", [
+    (Atoms("ArNe", positions=[[0, 0, 0], [1, 0, 0]]), {}, "single element"),
+    (Atoms("Ar2", positions=[[0, 0, 0], [0, 0, 0]]), {}, "overlap"),
+    (Atoms("Ar2", positions=[[0, 0, 0], [1, 0, 0]]), {"lammps_cutoff": 1e16}, "precision"),
+])
+def test_lammps_invalid_geometries_are_rejected(tmp_path, fake_lammps, atoms, overrides, message):
+    with pytest.raises(ValueError, match=message):
+        run_single_point(atoms, tmp_path / "run", lammps_config(fake_lammps, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+def test_lammps_options_are_rejected_for_other_engines(tmp_path, molecule):
+    with pytest.raises(ValueError, match="LAMMPS-specific"):
+        run_single_point(molecule, tmp_path / "run", config("orca", sys.executable, lammps_sigma=3.4))
+
+
+def test_lammps_cli(tmp_path, fake_lammps, capsys):
+    xyz = tmp_path / "ar.xyz"
+    xyz.write_text("2\nargon\nAr 0 0 0\nAr 0 0 4\n")
+    args = ["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+            "--engine", "lammps", "--executable", fake_lammps, "--method", "LJ",
+            "--basis", "none", "--charge", "0", "--multiplicity", "1",
+            "--lammps-epsilon", "0.0103", "--lammps-sigma", "3.4", "--lammps-cutoff", "8.5"]
+    assert main(args) == 0
+    assert "Energy:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("symbols,positions,epsilon,sigma,cutoff", [
+    ("Na", [[0, 0, 0]], 0.01, 3.0, 8.0),
+    ("Ar2", [[0, 0, 0], [2.9, 0, 0]], 0.01, 3.0, 8.0),
+    ("Ar2", [[0, 0, 0], [3.0 * 2**(1/6), 0, 0]], 0.01, 3.0, 8.0),
+    ("Ar2", [[0, 0, 0], [8, 0, 0]], 0.01, 3.0, 8.0),
+    ("Ar3", [[-2, 1, 0], [1.5, 1, 0], [-2, 4.5, 0]], 0.02, 2.8, 6.0),
+])
+def test_installed_lammps(tmp_path, symbols, positions, epsilon, sigma, cutoff):
+    program = os.environ.get("ASE_WORKFLOWS_LAMMPS_EXECUTABLE")
+    if not program:
+        pytest.skip("Set ASE_WORKFLOWS_LAMMPS_EXECUTABLE to a LAMMPS executable")
+    atoms = Atoms(symbols, positions=positions)
+    result = run_single_point(
+        atoms, tmp_path / "run with spaces",
+        lammps_config(program, lammps_epsilon=epsilon, lammps_sigma=sigma, lammps_cutoff=cutoff),
+    )
+    expected = 0.0
+    for i in range(len(atoms)):
+        for j in range(i):
+            distance = atoms.get_distance(i, j)
+            if distance < cutoff:
+                ratio = sigma / distance
+                expected += 4 * epsilon * (ratio**12 - ratio**6)
+    assert result.energy_ev == pytest.approx(expected, abs=1e-12)
+    assert json.loads(result.metadata.read_text())["lammps_version"]
 
 
 @pytest.mark.parametrize("method,expected", [
@@ -1842,6 +1999,8 @@ def test_installed_qchem_dft_reference(tmp_path, method, charge, multiplicity, e
                   "espresso_ecutwfc": 50, "espresso_ecutrho": 400}),
     ("dftb", {"method": "SCC-DFTB", "basis": "slater-koster"}),
     ("qchem", {}),
+    ("lammps", {"method": "LJ", "basis": "none", "nprocs": 1,
+                "lammps_epsilon": 0.01, "lammps_sigma": 3.0, "lammps_cutoff": 8.0}),
 ])
 @pytest.mark.parametrize("geometry_problem", ["empty", "nonfinite", "periodic", "constrained"])
 def test_all_engines_reject_invalid_geometry_before_creating_output(
