@@ -39,6 +39,9 @@ class SinglePointConfig:
     cp2k_vacuum: float | None = None
     cp2k_cutoff: float | None = None
     cp2k_potential: str | None = None
+    vasp_vacuum: float | None = None
+    vasp_cutoff: float | None = None
+    vasp_setups: str | None = None
 
 
 @dataclass(frozen=True)
@@ -54,6 +57,13 @@ class _PythonEngineResult(TypedDict):
     engine_version: str
 
 
+class _VaspResult(TypedDict):
+    energy_ev: float
+    vasp_version: str
+    valence_electrons: int
+    pseudopotentials: list[str]
+
+
 def read_geometry(path: str | Path) -> Atoms:
     """Read exactly one geometry in an ASE-supported format."""
     images = read(str(path), index=":")
@@ -62,9 +72,16 @@ def read_geometry(path: str | Path) -> Atoms:
     return images[0]
 
 
+def _validate_positive_setting(config: SinglePointConfig, name: str) -> None:
+    value = getattr(config, name)
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or value <= 0 or value > sys.float_info.max or not math.isfinite(value)):
+        raise ValueError(f"{name} must be a positive finite number.")
+
+
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k"):
-        raise ValueError("Engine must be 'gaussian', 'orca', 'nwchem', 'psi4', 'pyscf', 'xtb', or 'cp2k'.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp"):
+        raise ValueError("Engine must be 'gaussian', 'orca', 'nwchem', 'psi4', 'pyscf', 'xtb', 'cp2k', or 'vasp'.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -91,28 +108,41 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
         if config.method.upper() != "PBE":
             raise ValueError("CP2K currently supports only the PBE method.")
         for name in ("cp2k_vacuum", "cp2k_cutoff"):
-            value = getattr(config, name)
-            if (isinstance(value, bool) or not isinstance(value, (int, float))
-                    or value <= 0 or value > sys.float_info.max or not math.isfinite(value)):
-                raise ValueError(f"{name} must be a positive finite number.")
+            _validate_positive_setting(config, name)
         if not isinstance(config.cp2k_potential, str) or not re.fullmatch(
             r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", config.cp2k_potential
         ):
             raise ValueError("cp2k_potential must be a single pseudopotential token.")
     elif any(value is not None for value in cp2k_options):
         raise ValueError("CP2K-specific options can only be used with the CP2K engine.")
+    vasp_options = (config.vasp_vacuum, config.vasp_cutoff, config.vasp_setups)
+    if config.engine == "vasp":
+        if config.method.upper() != "PBE":
+            raise ValueError("VASP currently supports only the PBE method.")
+        if config.basis.lower() != "plane-wave":
+            raise ValueError("VASP uses a plane-wave basis; use 'plane-wave'.")
+        for name in ("vasp_vacuum", "vasp_cutoff"):
+            _validate_positive_setting(config, name)
+        assert config.vasp_cutoff is not None
+        if float(f"{config.vasp_cutoff:.6f}") == 0:
+            raise ValueError("vasp_cutoff is too small for ASE's VASP input precision.")
+        if config.vasp_setups not in ("minimal", "recommended"):
+            raise ValueError("vasp_setups must be 'minimal' or 'recommended'.")
+    elif any(value is not None for value in vasp_options):
+        raise ValueError("VASP-specific options can only be used with the VASP engine.")
     if len(atoms) == 0 or np.any(atoms.numbers <= 0):
         raise ValueError("A geometry with real atoms is required.")
     if atoms.pbc.any() or atoms.constraints:
         raise ValueError("Only non-periodic, unconstrained geometries are supported.")
     if not np.isfinite(atoms.positions).all():
         raise ValueError("Atomic coordinates must be finite.")
-    if config.engine == "cp2k":
-        assert config.cp2k_vacuum is not None
+    if config.engine in ("cp2k", "vasp"):
+        vacuum = config.cp2k_vacuum if config.engine == "cp2k" else config.vasp_vacuum
+        assert vacuum is not None
         with np.errstate(over="ignore", invalid="ignore"):
-            cell = np.ptp(atoms.positions, axis=0) + 2 * float(config.cp2k_vacuum)
+            cell = np.ptp(atoms.positions, axis=0) + 2 * float(vacuum)
         if not np.isfinite(cell).all():
-            raise ValueError("CP2K cell dimensions must be finite.")
+            raise ValueError(f"{config.engine.upper()} cell dimensions must be finite.")
     electrons = int(atoms.numbers.sum()) - config.charge
     unpaired = config.multiplicity - 1
     if electrons < 0 or unpaired > electrons or (electrons - unpaired) % 2:
@@ -130,7 +160,29 @@ def _settings(config: SinglePointConfig) -> dict:
     if config.engine != "cp2k":
         for name in ("cp2k_vacuum", "cp2k_cutoff", "cp2k_potential"):
             del settings[name]
+    if config.engine != "vasp":
+        for name in ("vasp_vacuum", "vasp_cutoff", "vasp_setups"):
+            del settings[name]
     return settings
+
+
+def _run_vasp(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> _VaspResult:
+    write(output / "geometry.xyz", atoms, format="xyz")
+    (output / "vasp-input.json").write_text(json.dumps(_settings(config), indent=2) + "\n")
+    worker = Path(__file__).resolve().with_name("_vasp_worker.py")
+    worker_log = output / "vasp-worker.log"
+    env = os.environ.copy()
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        env[name] = str(config.nprocs)
+    with worker_log.open("w") as log:
+        try:
+            subprocess.run(
+                [sys.executable, str(worker), str(output), str(executable)],
+                cwd=output, env=env, stdout=log, stderr=subprocess.STDOUT, check=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"VASP worker failed; inspect {worker_log}") from exc
+    return json.loads((output / "vasp-result.json").read_text())
 
 
 def _run_cp2k(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
@@ -328,7 +380,12 @@ def run_single_point(
     python_result = None
     xtb_version = None
     cp2k_version = None
-    if config.engine == "cp2k":
+    vasp_result = None
+    if config.engine == "vasp":
+        vasp_result = _run_vasp(work, output, config, executable)
+        energy = float(vasp_result["energy_ev"])
+        log = output / "OUTCAR"
+    elif config.engine == "cp2k":
         energy, cp2k_version = _run_cp2k(work, output, config, executable)
         log = output / "cp2k.log"
     elif config.engine == "xtb":
@@ -392,7 +449,7 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "xtb", "cp2k"):
+    if config.engine not in ("psi4", "pyscf", "xtb", "cp2k", "vasp"):
         write(output / "geometry.xyz", atoms, format="xyz")
     metadata = output / "metadata.json"
     metadata_data = {
@@ -407,5 +464,9 @@ def run_single_point(
         metadata_data["xtb_version"] = xtb_version
     if cp2k_version is not None:
         metadata_data["cp2k_version"] = cp2k_version
+    if vasp_result is not None:
+        metadata_data["vasp_version"] = vasp_result["vasp_version"]
+        metadata_data["vasp_pseudopotentials"] = vasp_result["pseudopotentials"]
+        metadata_data["vasp_valence_electrons"] = vasp_result["valence_electrons"]
     metadata.write_text(json.dumps(metadata_data, indent=2, allow_nan=False) + "\n")
     return SinglePointResult(energy, output, metadata)

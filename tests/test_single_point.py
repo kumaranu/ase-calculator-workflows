@@ -1,4 +1,5 @@
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -200,6 +201,68 @@ if mode != "missing-termination":
     print(" PROGRAM ENDED AT 2026-01-01")
 """
 
+FAKE_VASP = """\
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+from ase.io import read
+
+mode = os.environ.get("FAKE_VASP_MODE", "")
+if mode == "failure":
+    print("simulated VASP failure", file=sys.stderr)
+    sys.exit(7)
+atoms = read("POSCAR")
+incar = Path("INCAR").read_text()
+ispin = int(re.search(r"ISPIN\\s*=\\s*(\\d+)", incar, re.I).group(1))
+Path("arguments.json").write_text(json.dumps({
+    "threads": [os.environ.get(name) for name in
+                ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
+}))
+basis = "".join("<v>" + " ".join(str(x) for x in row) + "</v>" for row in atoms.cell)
+positions = "".join("<v>" + " ".join(str(x) for x in row) + "</v>"
+                    for row in atoms.get_scaled_positions())
+species = "".join(f"<rc><c>{symbol}</c><c>1</c></rc>" for symbol in atoms.symbols)
+forces = "<v>0 0 0</v>" * len(atoms)
+structure = ("<crystal><varray name='basis'>" + basis + "</varray></crystal>"
+             "<varray name='positions'>" + positions + "</varray>")
+energy = "nan" if mode == "nan" else "-5.125"
+scf = "<energy><i name='e_fr_energy'>-5.2</i><i name='e_0_energy'>-5.125</i></energy>"
+if mode == "nan":
+    scf = "<energy><i name='e_fr_energy'>nan</i><i name='e_0_energy'>nan</i></energy>"
+spin_kpoints = "".join(
+    f"<set comment='spin {i}'><set comment='kpoint 1'><r>0 1</r></set></set>"
+    for i in range(1, ispin + 1)
+)
+xml = ("<modeling><kpoints><varray name='kpointlist'><v>0 0 0</v></varray>"
+       "<varray name='weights'><v>1</v></varray></kpoints>"
+       f"<parameters><i name='ISPIN' type='int'>{ispin}</i></parameters>"
+       "<atominfo><array name='atoms'><set>" + species + "</set></array></atominfo>"
+       "<structure name='initialpos'>" + structure + "</structure>"
+       "<calculation><scstep>" + scf + "</scstep>"
+       f"<energy><i name='e_fr_energy'>{energy}</i></energy>"
+       "<structure>" + structure + "</structure>"
+       "<varray name='forces'>" + forces + "</varray>"
+       "<eigenvalues><array><set>" + spin_kpoints + "</set></array></eigenvalues>"
+       "</calculation></modeling>")
+if mode != "missing-xml":
+    Path("vasprun.xml").write_text(xml)
+version = "5.4.4" if mode == "old-version" else "6.4.3"
+out = f" vasp.{version} synthetic test\\n"
+if ispin == 2:
+    out += " number of electron       1.0 magnetization       1.0\\n"
+if mode == "unconverged":
+    out += " aborting loop EDIFF was not reached (unconverged)\\n"
+elif mode != "missing-convergence":
+    out += " aborting loop because EDIFF is reached\\n"
+if mode != "missing-termination":
+    out += " General timing and accounting informations for this job:\\n"
+Path("OUTCAR").write_text(out)
+print("synthetic VASP output")
+"""
+
 
 @pytest.fixture
 def molecule():
@@ -234,6 +297,203 @@ def fake_cp2k(tmp_path):
     path.write_text(f"#!{sys.executable}\n" + FAKE_CP2K)
     path.chmod(0o755)
     return str(path)
+
+
+@pytest.fixture
+def fake_vasp(tmp_path, monkeypatch):
+    pseudopotentials = tmp_path / "pseudopotentials" / "potpaw_PBE"
+    for symbol, setup, valence in (("H", "", 1), ("O", "", 6), ("Na", "", 1), ("Na", "_pv", 7)):
+        directory = pseudopotentials / (symbol + setup)
+        directory.mkdir(parents=True)
+        (directory / "POTCAR").write_text(
+            f"TITEL = PAW_PBE {symbol}{setup} test\nline 1\nline 2\nline 3\n"
+            f"parameters; ZVAL = {valence}.0\n"
+        )
+    monkeypatch.setenv("VASP_PP_PATH", str(pseudopotentials.parent))
+    monkeypatch.delenv("VASP_PP_VERSION", raising=False)
+    path = tmp_path / "fake vasp"
+    path.write_text(f"#!{sys.executable}\n" + FAKE_VASP)
+    path.chmod(0o755)
+    return str(path)
+
+
+def vasp_config(program, **overrides):
+    values = dict(method="PBE", basis="plane-wave", vasp_vacuum=6.0,
+                  vasp_cutoff=400.0, vasp_setups="minimal")
+    values.update(overrides)
+    return config("vasp", program, **values)
+
+
+@pytest.mark.parametrize("charge,multiplicity", [(0, 1), (1, 2)])
+def test_vasp_single_point(tmp_path, molecule, fake_vasp, monkeypatch, charge, multiplicity):
+    molecule.positions += [5.0, -3.0, 2.0]
+    original_positions = molecule.positions.copy()
+    monkeypatch.setenv("OMP_NUM_THREADS", "97")
+    result = run_single_point(
+        molecule, tmp_path / "run with spaces",
+        vasp_config(fake_vasp, charge=charge, multiplicity=multiplicity),
+    )
+    incar = (result.output_dir / "INCAR").read_text().upper()
+    assert re.search(r"ENCUT\s*=\s*400", incar)
+    assert re.search(r"ISPIN\s*=\s*" + str(1 if multiplicity == 1 else 2), incar)
+    if multiplicity == 2:
+        assert re.search(r"NUPDOWN\s*=\s*1", incar)
+        assert re.search(r"NELECT\s*=\s*1", incar)
+    assert re.search(r"NSW\s*=\s*0", incar)
+    poscar = read_geometry(result.output_dir / "POSCAR")
+    assert poscar.pbc.all()
+    assert poscar.cell.lengths() == pytest.approx([12, 12, 12.74])
+    assert poscar.positions[0] == pytest.approx([6, 6, 6])
+    assert "Gamma" in (result.output_dir / "KPOINTS").read_text()
+    assert json.loads((result.output_dir / "arguments.json").read_text())["threads"] == ["2"] * 3
+    assert os.environ["OMP_NUM_THREADS"] == "97"
+    assert result.energy_ev == pytest.approx(-5.05)
+    metadata = json.loads(result.metadata.read_text())
+    assert metadata["vasp_version"] == "6.4.3"
+    assert metadata["vasp_valence_electrons"] == 2 - charge
+    assert len(metadata["vasp_pseudopotentials"]) == 1
+    assert (molecule.positions == original_positions).all()
+    assert molecule.calc is None
+
+
+def test_vasp_multiple_species_pseudopotential_order(tmp_path, fake_vasp):
+    atoms = Atoms("HOH", positions=[[0, 0, 0], [0, 0, 0.96], [0, 0.8, 1.5]])
+    result = run_single_point(atoms, tmp_path / "run", vasp_config(fake_vasp))
+    metadata = json.loads(result.metadata.read_text())
+    assert metadata["vasp_valence_electrons"] == 8
+    assert [Path(path).parent.name for path in metadata["vasp_pseudopotentials"]] == ["H", "O"]
+    assert read_geometry(result.output_dir / "POSCAR").get_chemical_symbols() == ["H", "H", "O"]
+
+
+@pytest.mark.parametrize("setup,folder,valence", [("minimal", "Na", 1), ("recommended", "Na_pv", 7)])
+def test_vasp_selected_setup(tmp_path, fake_vasp, setup, folder, valence):
+    atoms = Atoms("Na", positions=[[0, 0, 0]])
+    result = run_single_point(atoms, tmp_path / "run", vasp_config(fake_vasp, multiplicity=2, vasp_setups=setup))
+    metadata = json.loads(result.metadata.read_text())
+    assert Path(metadata["vasp_pseudopotentials"][0]).parent.name == folder
+    assert metadata["vasp_valence_electrons"] == valence
+
+
+def test_vasp_versioned_pseudopotential_directory(tmp_path, molecule, fake_vasp, monkeypatch):
+    root = tmp_path / "pseudopotentials"
+    (root / "potpaw_PBE.54").symlink_to(root / "potpaw_PBE", target_is_directory=True)
+    monkeypatch.setenv("VASP_PP_VERSION", "54")
+    result = run_single_point(molecule, tmp_path / "run", vasp_config(fake_vasp))
+    metadata = json.loads(result.metadata.read_text())
+    assert "potpaw_PBE.54" in Path(metadata["vasp_pseudopotentials"][0]).parts
+
+
+@pytest.mark.parametrize("mode,message", [
+    ("failure", "returned an error: 7"),
+    ("missing-xml", "vasprun.xml"),
+    ("old-version", "VASP 6 is required"),
+    ("missing-termination", "normal termination"),
+    ("unconverged", "SCF convergence"),
+    ("missing-convergence", "SCF convergence"),
+    ("nan", "finite energy"),
+])
+def test_vasp_failure_does_not_report_success(tmp_path, molecule, fake_vasp, monkeypatch, mode, message):
+    monkeypatch.setenv("FAKE_VASP_MODE", mode)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="VASP worker failed"):
+        run_single_point(molecule, output, vasp_config(fake_vasp))
+    assert message in (output / "vasp-worker.log").read_text()
+    if mode == "failure":
+        assert "simulated VASP failure" in (output / "vasp.out").read_text()
+    assert not (output / "metadata.json").exists()
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "B3LYP"}, {"basis": "none"}, {"vasp_vacuum": None},
+    {"vasp_vacuum": float("nan")}, {"vasp_vacuum": 1e308},
+    {"vasp_cutoff": None}, {"vasp_cutoff": 0}, {"vasp_cutoff": 1e-8}, {"vasp_cutoff": True},
+    {"vasp_setups": None}, {"vasp_setups": "unknown"},
+])
+def test_vasp_invalid_settings_do_not_create_output(tmp_path, molecule, fake_vasp, overrides):
+    with pytest.raises(ValueError):
+        run_single_point(molecule, tmp_path / "run", vasp_config(fake_vasp, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+def test_vasp_settings_rejected_by_other_engines(tmp_path, molecule):
+    with pytest.raises(ValueError, match="only be used"):
+        run_single_point(molecule, tmp_path / "run", config("orca", sys.executable, vasp_vacuum=6))
+
+
+def test_vasp_incompatible_valence_electrons_are_rejected(tmp_path, fake_vasp):
+    atoms = Atoms("H", positions=[[0, 0, 0]])
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="VASP worker failed"):
+        run_single_point(atoms, output, vasp_config(fake_vasp, charge=1, multiplicity=1))
+    assert "positive integer number of valence electrons" in (output / "vasp-worker.log").read_text()
+    assert not (output / "OUTCAR").exists()
+    assert not (output / "metadata.json").exists()
+
+
+def test_vasp_valence_spin_mismatch_is_rejected(tmp_path, molecule, fake_vasp):
+    potcar = tmp_path / "pseudopotentials" / "potpaw_PBE" / "H" / "POTCAR"
+    potcar.write_text(potcar.read_text().replace("ZVAL = 1.0", "ZVAL = 0.5"))
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="VASP worker failed"):
+        run_single_point(molecule, output, vasp_config(fake_vasp))
+    assert "inconsistent with the VASP valence electrons" in (output / "vasp-worker.log").read_text()
+    assert not (output / "metadata.json").exists()
+
+
+def test_vasp_wrong_pseudopotential_element_is_rejected(tmp_path, molecule, fake_vasp):
+    potcar = tmp_path / "pseudopotentials" / "potpaw_PBE" / "H" / "POTCAR"
+    potcar.write_text(potcar.read_text().replace("PAW_PBE H ", "PAW_PBE O "))
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="VASP worker failed"):
+        run_single_point(molecule, output, vasp_config(fake_vasp))
+    assert "pseudopotential does not match H" in (output / "vasp-worker.log").read_text()
+    assert not (output / "metadata.json").exists()
+
+
+def test_vasp_compressed_pseudopotential_is_rejected(tmp_path, molecule, fake_vasp):
+    potcar = tmp_path / "pseudopotentials" / "potpaw_PBE" / "H" / "POTCAR"
+    potcar.rename(potcar.with_name("POTCAR.Z"))
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="VASP worker failed"):
+        run_single_point(molecule, output, vasp_config(fake_vasp))
+    assert "must be uncompressed" in (output / "vasp-worker.log").read_text()
+    assert not (output / "metadata.json").exists()
+
+
+def test_vasp_missing_pseudopotential_is_reported(tmp_path, molecule, fake_vasp, monkeypatch):
+    monkeypatch.setenv("VASP_PP_PATH", str(tmp_path / "missing"))
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="VASP worker failed"):
+        run_single_point(molecule, output, vasp_config(fake_vasp))
+    assert "VASP_PP_PATH" in (output / "vasp-worker.log").read_text()
+    assert not (output / "metadata.json").exists()
+
+
+def test_vasp_cli(tmp_path, fake_vasp, capsys):
+    xyz = tmp_path / "h2.xyz"
+    xyz.write_text("2\nhydrogen\nH 0 0 0\nH 0 0 0.74\n")
+    args = ["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+            "--engine", "vasp", "--executable", fake_vasp, "--method", "PBE",
+            "--basis", "plane-wave", "--charge", "0", "--multiplicity", "1",
+            "--vasp-vacuum", "6", "--vasp-cutoff", "400", "--vasp-setups", "minimal"]
+    assert main(args) == 0
+    assert "Energy:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("charge,multiplicity", [(0, 1), (1, 2)])
+def test_installed_vasp(tmp_path, charge, multiplicity):
+    program = os.environ.get("ASE_WORKFLOWS_VASP_EXECUTABLE")
+    if not program:
+        pytest.skip("Set ASE_WORKFLOWS_VASP_EXECUTABLE to a licensed VASP 6 executable")
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
+    result = run_single_point(
+        atoms, tmp_path / "run",
+        vasp_config(program, charge=charge, multiplicity=multiplicity, nprocs=1),
+    )
+    assert math.isfinite(result.energy_ev)
+    log = (result.output_dir / "OUTCAR").read_text(errors="replace")
+    assert "aborting loop because EDIFF is reached" in log
+    assert "General timing and accounting informations for this job" in log
 
 
 def cp2k_config(program, **overrides):
@@ -630,6 +890,7 @@ def test_real_ase_adapter_with_simulated_engine(tmp_path, molecule, engine, outp
     assert data["settings"]["charge"] == 0
     assert data["settings"]["multiplicity"] == 1
     assert "cp2k_vacuum" not in data["settings"]
+    assert "vasp_vacuum" not in data["settings"]
     assert data["resolved_executable"] == program
     content = (result.output_dir / input_file).read_text()
     assert "HF" in content and "STO-3G" in content
