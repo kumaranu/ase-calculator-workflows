@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 from typing import TypedDict
+from xml.etree import ElementTree
 
 import numpy as np
 from ase import Atoms
@@ -21,7 +22,7 @@ from ase.calculators.gaussian import Gaussian
 from ase.calculators.nwchem import NWChem
 from ase.calculators.orca import ORCA, OrcaProfile
 from ase.io import read, write
-from ase.units import Hartree
+from ase.units import Hartree, Rydberg
 
 
 _XTB_METHODS = {"gfn0-xtb": 0, "gfn1-xtb": 1, "gfn2-xtb": 2}
@@ -169,11 +170,12 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
         raise ValueError("Only non-periodic, unconstrained geometries are supported.")
     if not np.isfinite(atoms.positions).all():
         raise ValueError("Atomic coordinates must be finite.")
-    if config.engine in ("cp2k", "vasp", "gpaw"):
+    if config.engine in ("cp2k", "vasp", "gpaw", "espresso"):
         vacuum = {
             "cp2k": config.cp2k_vacuum,
             "vasp": config.vasp_vacuum,
             "gpaw": config.gpaw_vacuum,
+            "espresso": config.espresso_vacuum,
         }[config.engine]
         assert vacuum is not None
         with np.errstate(over="ignore", invalid="ignore"):
