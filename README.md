@@ -2,7 +2,7 @@
 
 A standalone Python API and CLI for isolated-molecule **single-point energies**
 using ASE geometries with Gaussian, ORCA, NWChem, Psi4, PySCF, xTB, CP2K,
-VASP, GPAW, Quantum ESPRESSO, and DFTB+. This is separate from the docking
+VASP, GPAW, Quantum ESPRESSO, DFTB+, and Q-Chem. This is separate from the docking
 website and can be integrated later. Other calculators and workflows are not
 yet implemented.
 
@@ -25,7 +25,7 @@ python -m pytest
 Install and configure the desired engine separately, including any required
 licenses, environment variables, runtime libraries, and scratch space. No
 engine is included. Gaussian, ORCA, NWChem, xTB, CP2K, VASP, Quantum ESPRESSO,
-and DFTB+ require their executable path or name on PATH. xTB must support `--json`; GFN0-xTB may require its
+DFTB+, and Q-Chem require their executable path or name on PATH. xTB must support `--json`; GFN0-xTB may require its
 parameter directory in `XTBPATH`. For Psi4, PySCF, or GPAW, supply the path to a
 Python interpreter with ASE and the chosen engine installed; for Psi4 this
 is not the Psi4 command-line executable. Tests normally use simulated engines.
@@ -45,6 +45,7 @@ CP2K_DATA_DIR=/path/to/cp2k/data ASE_WORKFLOWS_CP2K_EXECUTABLE=/path/to/cp2k.psm
 VASP_PP_PATH=/path/to/vasp/potentials ASE_WORKFLOWS_VASP_EXECUTABLE=/path/to/vasp_std python -m pytest
 ASE_WORKFLOWS_ESPRESSO_EXECUTABLE=/path/to/pw.x ASE_WORKFLOWS_ESPRESSO_PSEUDOS=/path/to/upfs python -m pytest
 ASE_WORKFLOWS_DFTB_EXECUTABLE=/path/to/dftb+ ASE_WORKFLOWS_DFTB_SLAKO_DIR=/path/to/mio-1-1 python -m pytest
+ASE_WORKFLOWS_QCHEM_EXECUTABLE=/path/to/qchem python -m pytest
 ```
 
 For the Quantum ESPRESSO integration tests, the UPF directory must contain
@@ -110,6 +111,10 @@ ase-single-point --geometry water.xyz --output water-dftb \
   --dftb-slako-dir /path/to/mio-1-1 \
   --dftb-angular-momentum H s --dftb-angular-momentum O p \
   --charge 0 --multiplicity 1 --nprocs 1
+
+ase-single-point --geometry water.xyz --output water-qchem \
+  --engine qchem --executable /path/to/qchem --method B3LYP --basis 6-31G \
+  --charge 0 --multiplicity 1 --nprocs 1
 ```
 
 Input must have exactly one geometry, explicit atoms including hydrogens, and
@@ -120,6 +125,16 @@ consistency is checked, not the physical state or chemistry.
 NWChem currently supports HF, PBE, and B3LYP and requires `--nprocs 1`.
 Its output path may contain only ASCII letters, digits, `/`, `.`, `_`, and
 `-`. Open-shell calculations use unrestricted HF or spin-polarized DFT.
+
+Q-Chem requires a separately licensed and configured installation, including
+its scratch environment. This workflow supports HF, PBE, and B3LYP with a
+Q-Chem built-in basis set. It uses a restricted reference for singlets and
+an unrestricted reference for higher multiplicities; unrestricted calculations
+can have spin contamination. Initial atomic charges and magnetic moments
+are ignored. `nprocs` controls Q-Chem's OpenMP threads; MPI is not launched.
+The workflow requests a single-point calculation and sets `SYM_IGNORE`;
+other numerical settings use Q-Chem defaults and local configuration. Use
+Q-Chem directly for custom basis sets, other methods, or additional settings.
 
 Psi4 runs in a separate Python process, with `nprocs` specifying its thread
 count. It uses a restricted reference for singlets and an unrestricted
@@ -244,15 +259,17 @@ Handle copied pseudopotentials according to their respective licenses.
 DFTB+ writes `dftb_in.hsd`, `geometry.gen`, `dftb.log`, `detailed.out`, and
 copies the required parameter files into `slakos/`; metadata records its
 version. Handle and cite the copied parameters according to their licenses.
+Q-Chem writes `qchem.in`, `qchem.out`, and `qchem-launcher.log`; metadata
+records its version.
 VASP writes its inputs, `OUTCAR`, `vasprun.xml`, `vasp.out`, and a worker log;
 metadata records its version, valence-electron count, and selected
 pseudopotential paths. Its output includes a `POTCAR` assembled from your
 licensed files; handle and share it according to your VASP license.
 The engine may create additional files. Metadata is written last; failure can
 leave a partial directory without metadata. Gaussian and ORCA must report
-normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, and DFTB+; NWChem must report its timing
+normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, and Q-Chem; NWChem must report its timing
 marker, and the Psi4, PySCF, and GPAW Python calls must return successfully. PySCF,
-CP2K, VASP, GPAW, Quantum ESPRESSO, and DFTB+ must also converge their SCF calculations. All engines must return a
+CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, and Q-Chem must also converge their SCF calculations. All engines must return a
 finite energy, but these checks do not establish scientific validity. Check
 the original engine output and convergence.
 
