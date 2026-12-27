@@ -132,6 +132,43 @@ dft = SimpleNamespace(RKS=lambda mol: Solver(mol, "RKS"),
                       UKS=lambda mol: Solver(mol, "UKS"))
 """
 
+FAKE_XTB = """\
+import json
+import os
+from pathlib import Path
+import sys
+
+mode = os.environ.get("FAKE_XTB_MODE", "")
+if mode == "failure":
+    print("simulated xTB failure")
+    sys.exit(7)
+args = sys.argv[1:]
+method = args[args.index("--gfn") + 1]
+Path("arguments.json").write_text(json.dumps({
+    "args": args,
+    "threads": [os.environ.get(name) for name in
+                ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
+    "geometry": Path("geometry.xyz").read_text(),
+}))
+result = {"total energy": -2.0 if mode == "mismatch" else -1.10000001,
+          "method": "GFN1-xTB" if mode == "wrong-method" else f"GFN{method}-xTB",
+          "xtb version": "test-version"}
+if mode == "json-nan":
+    result["total energy"] = float("nan")
+if mode == "json-huge":
+    result["total energy"] = 10 ** 400
+if mode == "missing-version":
+    del result["xtb version"]
+if mode == "bad-json":
+    Path("xtbout.json").write_text("{")
+elif mode != "missing-json":
+    Path("xtbout.json").write_text(json.dumps(result))
+energy = "nan" if mode == "nan" else "-1.100000012300"
+print(f" | TOTAL ENERGY {energy} Eh |")
+if mode != "missing-termination":
+    print("normal termination of xtb")
+"""
+
 
 @pytest.fixture
 def molecule():
@@ -150,6 +187,107 @@ def config(engine_name, program, **overrides):
                   charge=0, multiplicity=1, nprocs=2)
     values.update(overrides)
     return SinglePointConfig(**values)
+
+
+@pytest.fixture
+def fake_xtb(tmp_path):
+    path = tmp_path / "fake xtb"
+    path.write_text(f"#!{sys.executable}\n" + FAKE_XTB)
+    path.chmod(0o755)
+    return str(path)
+
+
+@pytest.mark.parametrize("method,gfn", [
+    ("GFN0-xTB", "0"),
+    ("gfn1-xtb", "1"),
+    ("GFN2-xTB", "2"),
+])
+def test_xtb_single_point(tmp_path, molecule, fake_xtb, monkeypatch, method, gfn):
+    monkeypatch.setenv("OMP_NUM_THREADS", "97")
+    molecule.set_initial_charges([0.3, 0.7])
+    molecule.set_initial_magnetic_moments([0.5, 0.5])
+    result = run_single_point(
+        molecule, tmp_path / "run with spaces",
+        config("xtb", fake_xtb, method=method, basis="none", charge=1, multiplicity=2),
+    )
+    arguments = json.loads((result.output_dir / "arguments.json").read_text())
+    args = arguments["args"]
+    assert args[args.index("--gfn") + 1] == gfn
+    assert args[args.index("--chrg") + 1] == "1"
+    assert args[args.index("--uhf") + 1] == "1"
+    assert args[args.index("--parallel") + 1] == "2"
+    assert "--sp" in args and "--norestart" in args and "--json" in args
+    assert arguments["threads"] == ["2", "2", "2"]
+    assert os.environ["OMP_NUM_THREADS"] == "97"
+    assert "H" in arguments["geometry"]
+    assert result.energy_ev == pytest.approx(-1.1000000123 * Hartree, abs=1e-10)
+    metadata = json.loads(result.metadata.read_text())
+    assert metadata["xtb_version"] == "test-version"
+    assert metadata["settings"]["charge"] == 1
+    assert molecule.calc is None
+    assert molecule.get_initial_charges().tolist() == [0.3, 0.7]
+
+
+@pytest.mark.parametrize("mode,message", [
+    ("failure", "xTB failed"),
+    ("missing-termination", "normal termination"),
+    ("nan", "finite energy"),
+    ("missing-json", "JSON results"),
+    ("bad-json", "JSON results"),
+    ("mismatch", "does not match"),
+    ("json-nan", "does not match"),
+    ("json-huge", "does not match"),
+    ("wrong-method", "unexpected method"),
+    ("missing-version", "did not report its version"),
+])
+def test_xtb_failure_is_reported(tmp_path, molecule, fake_xtb, monkeypatch, mode, message):
+    monkeypatch.setenv("FAKE_XTB_MODE", mode)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match=message):
+        run_single_point(molecule, output, config("xtb", fake_xtb, method="GFN2-xTB", basis="none"))
+    assert not (output / "metadata.json").exists()
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "HF", "basis": "none"},
+    {"method": "GFN2-xTB", "basis": "STO-3G"},
+])
+def test_xtb_invalid_settings_do_not_create_output(tmp_path, molecule, fake_xtb, overrides):
+    with pytest.raises(ValueError):
+        run_single_point(molecule, tmp_path / "run", config("xtb", fake_xtb, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+def test_xtb_cli(tmp_path, fake_xtb, capsys):
+    xyz = tmp_path / "h2.xyz"
+    xyz.write_text("2\nhydrogen\nH 0 0 0\nH 0 0 0.74\n")
+    args = ["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+            "--engine", "xtb", "--executable", fake_xtb, "--method", "GFN2-xTB",
+            "--basis", "none", "--charge", "0", "--multiplicity", "1"]
+    assert main(args) == 0
+    assert "Energy:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("method,charge,multiplicity,energy_hartree", [
+    ("GFN0-xTB", 0, 1, -1.14997450),
+    ("GFN2-xTB", 0, 1, -0.98198369),
+    ("GFN1-xTB", 1, 2, -0.29081401),
+])
+def test_installed_xtb(tmp_path, method, charge, multiplicity, energy_hartree):
+    program = os.environ.get("ASE_WORKFLOWS_XTB_EXECUTABLE")
+    if not program:
+        pytest.skip("Set ASE_WORKFLOWS_XTB_EXECUTABLE to an xTB executable")
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
+    result = run_single_point(
+        atoms, tmp_path / "run",
+        config("xtb", program, method=method, basis="none",
+               charge=charge, multiplicity=multiplicity, nprocs=1),
+    )
+    assert result.energy_ev / Hartree == pytest.approx(energy_hartree, abs=1e-4)
+    data = json.loads((result.output_dir / "xtbout.json").read_text())
+    assert data["number of unpaired electrons"] == multiplicity - 1
+    assert data["method"].lower() == method.lower()
+    assert "normal termination of xtb" in (result.output_dir / "xtb.log").read_text()
 
 
 @pytest.fixture
