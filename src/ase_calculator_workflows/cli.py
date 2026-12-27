@@ -1,0 +1,40 @@
+"""Command-line entry point for single-point calculations."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from subprocess import CalledProcessError
+
+from ase.calculators.calculator import CalculatorError
+
+from .single_point import SinglePointConfig, read_geometry, run_single_point
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run an isolated-system Gaussian or ORCA single-point calculation.")
+    parser.add_argument("--geometry", required=True, help="Single geometry in an ASE-supported format")
+    parser.add_argument("--output", required=True, help="New output directory")
+    parser.add_argument("--engine", required=True, choices=("gaussian", "orca"))
+    parser.add_argument("--executable", required=True, help="Executable path or name on PATH")
+    parser.add_argument("--method", required=True, help="Engine-specific method, e.g. B3LYP")
+    parser.add_argument("--basis", required=True, help="Engine-specific basis, e.g. def2-SVP")
+    parser.add_argument("--charge", required=True, type=int)
+    parser.add_argument("--multiplicity", required=True, type=int)
+    parser.add_argument("--nprocs", type=int, default=1)
+    args = parser.parse_args(argv)
+    try:
+        config = SinglePointConfig(
+            args.engine, args.method, args.basis, args.charge,
+            args.multiplicity, args.executable, args.nprocs,
+        )
+        result = run_single_point(read_geometry(args.geometry), args.output, config)
+    except (ValueError, OSError, RuntimeError, CalculatorError, CalledProcessError) as exc:
+        print(f"ase-single-point: {exc}", file=sys.stderr)
+        return 1
+    print(f"Energy: {result.energy_ev:.12g} eV\nOutput: {result.output_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
