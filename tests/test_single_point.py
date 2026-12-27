@@ -704,6 +704,171 @@ def fake_espresso(tmp_path):
 
 
 @pytest.fixture
+def fake_abinit(tmp_path):
+    path = tmp_path / "fake abinit"
+    script = """\
+import json
+import os
+from pathlib import Path
+import sys
+
+mode = os.environ.get("FAKE_ABINIT_MODE", "")
+Path("arguments.json").write_text(json.dumps({
+    "args": sys.argv[1:],
+    "threads": [os.environ.get(name) for name in
+                ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
+}))
+if mode == "failure":
+    sys.exit(7)
+if mode == "missing-output":
+    sys.exit(0)
+lines = []
+if mode != "missing-version":
+    lines.append(".Version 10.0.3 of ABINIT, released 2024.")
+if mode != "unconverged":
+    lines.append(" At SCF step 6, etot is converged :")
+energy = "nan" if mode == "nan" else "invalid" if mode == "invalid" else "-1.2345678901D+00"
+if mode != "missing-energy":
+    lines.append(f"           etotal     {energy}")
+if mode == "duplicate-energy":
+    lines.append(f"           etotal     {energy}")
+if mode != "missing-completion":
+    lines.append(" Calculation completed.")
+Path("abinit.abo").write_text("\\n".join(lines) + "\\n")
+"""
+    path.write_text(f"#!{sys.executable}\n" + script)
+    path.chmod(0o755)
+    return str(path)
+
+
+@pytest.fixture
+def abinit_pseudos(tmp_path):
+    pseudos = {}
+    for symbol, number, valence in (("H", 1, 1), ("O", 8, 6)):
+        path = tmp_path / f"{symbol}.psp8"
+        path.write_text(f"{symbol} test\n{number}.0 {valence}.0 170501\n"
+                        "8 11 1 4 300 0\n0 0 0\n2 1 0\n1 1\n")
+        pseudos[symbol] = str(path)
+    return pseudos
+
+
+def abinit_config(program, pseudos, **overrides):
+    values = dict(method="PBE", basis="plane-wave", nprocs=1,
+                  abinit_vacuum=5.0, abinit_cutoff=20.0,
+                  abinit_pseudopotentials=pseudos)
+    values.update(overrides)
+    return config("abinit", program, **values)
+
+
+@pytest.mark.parametrize("charge", [0, -2])
+def test_abinit_single_point(tmp_path, water, fake_abinit, abinit_pseudos, charge):
+    water.positions += [5.0, -3.0, 2.0]
+    water.set_cell([[3, 0, 0], [1, 4, 0], [0, 0, 5]])
+    water.set_initial_magnetic_moments([2, 1, 1])
+    original = water.copy()
+    result = run_single_point(
+        water, tmp_path / "run with spaces",
+        abinit_config(fake_abinit, abinit_pseudos, charge=charge),
+    )
+    content = (result.output_dir / "abinit.abi").read_text()
+    assert f"charge {charge}" in content
+    assert "ecut 20\n" in content and "ixc 11" in content
+    assert "nsppol 1" in content and "nsym 1" in content and "kpt 0 0 0" in content
+    assert 'pseudos "pseudo/H.psp8,pseudo/O.psp8"' in content
+    assert "znucl 1 8" in content and "typat 2 1 1" in content
+    recorded = read(result.output_dir / "abinit.abi", format="abinit-in")
+    assert recorded.get_chemical_symbols() == ["O", "H", "H"]
+    assert recorded.cell.lengths() == pytest.approx([10, 11.52, 10.59])
+    assert recorded.positions == pytest.approx(original.positions - original.positions.min(axis=0) + 5)
+    for symbol, source in abinit_pseudos.items():
+        assert (result.output_dir / "pseudo" / f"{symbol}.psp8").read_bytes() == Path(source).read_bytes()
+    assert json.loads((result.output_dir / "arguments.json").read_text()) == {
+        "args": ["abinit.abi"], "threads": ["1"] * 3,
+    }
+    assert result.energy_ev == pytest.approx(-1.2345678901 * Hartree)
+    assert json.loads(result.metadata.read_text())["abinit_version"] == "10.0.3"
+    assert water.positions == pytest.approx(original.positions)
+    assert water.cell.array == pytest.approx(original.cell.array)
+    assert water.calc is None
+
+
+@pytest.mark.parametrize("mode,message", [
+    ("failure", "failed"), ("missing-output", "did not produce output"),
+    ("missing-completion", "normal completion"), ("unconverged", "SCF convergence"),
+    ("missing-energy", "one total energy"), ("duplicate-energy", "one total energy"),
+    ("invalid", "invalid energy"), ("nan", "finite energy"), ("missing-version", "version"),
+])
+def test_abinit_failures(tmp_path, molecule, fake_abinit, abinit_pseudos, monkeypatch, mode, message):
+    monkeypatch.setenv("FAKE_ABINIT_MODE", mode)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match=message):
+        run_single_point(molecule, output, abinit_config(fake_abinit, {"H": abinit_pseudos["H"]}))
+    assert not (output / "metadata.json").exists()
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "HF"}, {"basis": "grid"}, {"nprocs": 2}, {"charge": 1, "multiplicity": 2},
+    {"abinit_vacuum": None}, {"abinit_vacuum": float("inf")}, {"abinit_vacuum": 1e16},
+    {"abinit_cutoff": 0}, {"abinit_cutoff": float("nan")},
+    {"abinit_pseudopotentials": {}}, {"abinit_pseudopotentials": {"H": "/missing.psp8"}},
+    {"charge": 2},
+])
+def test_abinit_invalid_settings(tmp_path, molecule, fake_abinit, abinit_pseudos, overrides):
+    with pytest.raises(ValueError):
+        run_single_point(molecule, tmp_path / "run",
+                         abinit_config(fake_abinit, {"H": abinit_pseudos["H"]}, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+@pytest.mark.parametrize("header", [
+    "H\n8 6\n8\n0\n0\n0\n", "H\n1 1\n8\n0\n0\n2\n",
+    "H\n1 nan\n8\n0\n0\n0\n", "H\n1 1\n7\n0\n0\n0\n", "truncated\n",
+])
+def test_abinit_rejects_bad_psp8(tmp_path, molecule, fake_abinit, abinit_pseudos, header):
+    Path(abinit_pseudos["H"]).write_text(header)
+    with pytest.raises(ValueError, match="PSP8"):
+        run_single_point(molecule, tmp_path / "run", abinit_config(fake_abinit, {"H": abinit_pseudos["H"]}))
+    assert not (tmp_path / "run").exists()
+
+
+def test_abinit_options_rejected_for_other_engines(tmp_path, molecule):
+    with pytest.raises(ValueError, match="ABINIT-specific"):
+        run_single_point(molecule, tmp_path / "run", config("orca", sys.executable, abinit_cutoff=20))
+
+
+def test_abinit_cli(tmp_path, molecule, fake_abinit, abinit_pseudos, capsys):
+    xyz = tmp_path / "h2.xyz"
+    write(xyz, molecule)
+    args = ["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+            "--engine", "abinit", "--executable", fake_abinit, "--method", "PBE",
+            "--basis", "plane-wave", "--charge", "0", "--multiplicity", "1",
+            "--abinit-vacuum", "5", "--abinit-cutoff", "20",
+            "--abinit-pseudopotential", "H", abinit_pseudos["H"]]
+    assert main(args) == 0
+    assert "Energy:" in capsys.readouterr().out
+    assert main(args + ["--abinit-pseudopotential", "H", abinit_pseudos["H"]]) == 1
+    assert "only once" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("symbols,positions,charge", [
+    ("H2", [[0, 0, 0], [0, 0, 0.74]], 0),
+    ("OH2", [[0, 0, 0], [0, 0.76, 0.59], [0, -0.76, 0.59]], 0),
+    ("OH2", [[0, 0, 0], [0, 0.76, 0.59], [0, -0.76, 0.59]], 2),
+])
+def test_installed_abinit(tmp_path, symbols, positions, charge):
+    program = os.environ.get("ASE_WORKFLOWS_ABINIT_EXECUTABLE")
+    pseudo_dir = os.environ.get("ASE_WORKFLOWS_ABINIT_PSEUDOS")
+    if not program or not pseudo_dir:
+        pytest.skip("Set ASE_WORKFLOWS_ABINIT_EXECUTABLE and ASE_WORKFLOWS_ABINIT_PSEUDOS")
+    atoms = Atoms(symbols, positions=positions)
+    pseudos = {symbol: str(Path(pseudo_dir) / f"{symbol}.psp8") for symbol in set(atoms.get_chemical_symbols())}
+    result = run_single_point(atoms, tmp_path / "run", abinit_config(program, pseudos, charge=charge))
+    assert math.isfinite(result.energy_ev)
+    assert json.loads(result.metadata.read_text())["abinit_version"]
+    assert atoms.positions.tolist() == positions and atoms.calc is None
+
+
+@pytest.fixture
 def espresso_pseudos(tmp_path):
     pseudos = {}
     for symbol, valence in (("H", 1), ("O", 6)):
