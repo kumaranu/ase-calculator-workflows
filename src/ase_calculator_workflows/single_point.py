@@ -24,7 +24,7 @@ from ase.calculators.nwchem import NWChem
 from ase.calculators.orca import ORCA, OrcaProfile
 from ase.calculators.turbomole.parameters import TurbomoleParameters
 from ase.io import read, write
-from ase.units import Hartree, Rydberg
+from ase.units import Bohr, Hartree, Rydberg
 
 
 _XTB_METHODS = {"gfn0-xtb": 0, "gfn1-xtb": 1, "gfn2-xtb": 2}
@@ -61,6 +61,9 @@ class SinglePointConfig:
     lammps_epsilon: float | None = None
     lammps_sigma: float | None = None
     lammps_cutoff: float | None = None
+    abinit_vacuum: float | None = None
+    abinit_cutoff: float | None = None
+    abinit_pseudopotentials: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -99,8 +102,8 @@ def _validate_positive_setting(config: SinglePointConfig, name: str) -> None:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us"):
-        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, or gamess_us.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit"):
+        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, or abinit.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -141,6 +144,39 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             raise ValueError("xTB method must be GFN0-xTB, GFN1-xTB, or GFN2-xTB.")
         if config.basis.lower() != "none":
             raise ValueError("xTB has no separate basis set; use 'none'.")
+    abinit_options = (config.abinit_vacuum, config.abinit_cutoff, config.abinit_pseudopotentials)
+    if config.engine == "abinit":
+        if config.method.upper() != "PBE" or config.basis.lower() != "plane-wave":
+            raise ValueError("ABINIT requires PBE and the 'plane-wave' basis.")
+        if config.nprocs != 1 or config.multiplicity != 1:
+            raise ValueError("ABINIT currently supports only nprocs=1 and singlets.")
+        for name in ("abinit_vacuum", "abinit_cutoff"):
+            _validate_positive_setting(config, name)
+        pseudos = config.abinit_pseudopotentials
+        if not isinstance(pseudos, dict) or set(pseudos) != set(atoms.get_chemical_symbols()):
+            raise ValueError("ABINIT requires one PSP8 pseudopotential for each element.")
+        valence = 0.0
+        for symbol, filename in pseudos.items():
+            try:
+                if not isinstance(filename, str) or not filename:
+                    raise ValueError("Invalid path")
+                with Path(filename).open() as file:
+                    header = [file.readline().split() for _ in range(6)]
+                zatom = float(header[1][0].replace("D", "E").replace("d", "e"))
+                zion = float(header[1][1].replace("D", "E").replace("d", "e"))
+                if (zatom != atoms.numbers[atoms.get_chemical_symbols().index(symbol)]
+                        or not math.isfinite(zion) or not zion.is_integer()
+                        or zion <= 0 or zion > zatom
+                        or int(header[2][0]) != 8 or int(header[5][0]) not in (0, 1)):
+                    raise ValueError("Unsupported PSP8 header")
+            except (OSError, UnicodeError, IndexError, ValueError, OverflowError) as exc:
+                raise ValueError(f"Invalid scalar-relativistic PSP8 pseudopotential for {symbol}: {filename}") from exc
+            valence += atoms.get_chemical_symbols().count(symbol) * zion
+        valence -= config.charge
+        if not math.isfinite(valence) or valence <= 0 or not valence.is_integer() or int(valence) % 2:
+            raise ValueError("ABINIT charge and singlet multiplicity are inconsistent with pseudopotential valence electrons.")
+    elif any(value is not None for value in abinit_options):
+        raise ValueError("ABINIT-specific options can only be used with the ABINIT engine.")
     cp2k_options = (config.cp2k_vacuum, config.cp2k_cutoff, config.cp2k_potential)
     if config.engine == "cp2k":
         if config.method.upper() != "PBE":
@@ -270,12 +306,25 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
                 shifted - padding, relative, rtol=1e-12, atol=0)
                 or len(np.unique(shifted, axis=0)) != len(atoms)):
             raise ValueError("LAMMPS cell padding would lose coordinate precision.")
-    if config.engine in ("cp2k", "vasp", "gpaw", "espresso"):
+    if config.engine == "abinit":
+        assert config.abinit_vacuum is not None
+        with np.errstate(over="ignore", invalid="ignore"):
+            relative = atoms.positions - np.min(atoms.positions, axis=0)
+            shifted = relative + config.abinit_vacuum
+            cell = np.ptp(atoms.positions, axis=0) + 2 * config.abinit_vacuum
+        if not np.isfinite(cell).all() or not np.isfinite(shifted).all():
+            raise ValueError("ABINIT cell dimensions and positions must be finite.")
+        if (not np.all(shifted < cell) or not np.allclose(
+                shifted - config.abinit_vacuum, relative, rtol=1e-12, atol=0)
+                or len(np.unique(shifted, axis=0)) != len(np.unique(relative, axis=0))):
+            raise ValueError("ABINIT cell padding would lose coordinate precision.")
+    if config.engine in ("cp2k", "vasp", "gpaw", "espresso", "abinit"):
         vacuum = {
             "cp2k": config.cp2k_vacuum,
             "vasp": config.vasp_vacuum,
             "gpaw": config.gpaw_vacuum,
             "espresso": config.espresso_vacuum,
+            "abinit": config.abinit_vacuum,
         }[config.engine]
         assert vacuum is not None
         with np.errstate(over="ignore", invalid="ignore"):
@@ -322,7 +371,70 @@ def _settings(config: SinglePointConfig) -> dict:
     if config.engine != "lammps":
         for name in ("lammps_epsilon", "lammps_sigma", "lammps_cutoff"):
             del settings[name]
+    if config.engine != "abinit":
+        for name in ("abinit_vacuum", "abinit_cutoff", "abinit_pseudopotentials"):
+            del settings[name]
     return settings
+
+
+def _run_abinit(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
+    assert config.abinit_vacuum is not None
+    assert config.abinit_cutoff is not None
+    assert config.abinit_pseudopotentials is not None
+    write(output / "geometry.xyz", atoms, format="xyz")
+    atoms.set_cell(np.ptp(atoms.positions, axis=0) + 2 * config.abinit_vacuum)
+    atoms.positions = atoms.positions - np.min(atoms.positions, axis=0) + config.abinit_vacuum
+    symbols = atoms.get_chemical_symbols()
+    species = sorted(set(symbols), key=lambda symbol: atoms.numbers[symbols.index(symbol)])
+    pseudo_dir = output / "pseudo"
+    pseudo_dir.mkdir()
+    for symbol in species:
+        shutil.copyfile(config.abinit_pseudopotentials[symbol], pseudo_dir / f"{symbol}.psp8")
+    cell = " ".join(f"{length:.17g}" for length in atoms.cell.lengths())
+    znucl = " ".join(str(atoms.numbers[symbols.index(symbol)]) for symbol in species)
+    typat = " ".join(str(species.index(symbol) + 1) for symbol in symbols)
+    pseudos = ",".join(f"pseudo/{symbol}.psp8" for symbol in species)
+    positions = "\n".join(" ".join(f"{x:.17g}" for x in position / Bohr) for position in atoms.positions)
+    (output / "abinit.abi").write_text(
+        f"acell {cell} angstrom\nrprim 1 0 0 0 1 0 0 0 1\n"
+        f"ntypat {len(species)}\nznucl {znucl}\nnatom {len(atoms)}\ntypat {typat}\n"
+        f'pseudos "{pseudos}"\nxcart\n{positions}\n'
+        f"ecut {config.abinit_cutoff:.17g}\nixc 11\ncharge {config.charge}\n"
+        "nsppol 1\noccopt 1\nnsym 1\nkptopt 0\nnkpt 1\nkpt 0 0 0\n"
+        "nstep 100\ntoldfe 1.0d-8\ndiemac 2.0\n"
+    )
+    log_path = output / "abinit.log"
+    result_path = output / "abinit.abo"
+    env = os.environ.copy()
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        env[name] = "1"
+    with log_path.open("w") as log:
+        try:
+            subprocess.run([str(executable), "abinit.abi"], cwd=output, env=env,
+                           stdout=log, stderr=subprocess.STDOUT, check=True)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"ABINIT failed; inspect {log_path}") from exc
+    try:
+        text = result_path.read_text(errors="replace")
+    except OSError as exc:
+        raise RuntimeError(f"ABINIT did not produce output; inspect {log_path}") from exc
+    if "Calculation completed." not in text:
+        raise RuntimeError(f"ABINIT did not report normal completion; inspect {result_path}")
+    if len(re.findall(r"(?m)^\s*At SCF step\s+\d+,\s+etot is converged\s*:", text)) != 1:
+        raise RuntimeError(f"ABINIT did not report SCF convergence; inspect {result_path}")
+    energies = re.findall(r"(?m)^\s+etotal\s+(\S+)\s*$", text)
+    if len(energies) != 1:
+        raise RuntimeError(f"ABINIT did not report one total energy; inspect {result_path}")
+    try:
+        energy = float(energies[0].replace("D", "E").replace("d", "e"))
+    except ValueError as exc:
+        raise RuntimeError(f"ABINIT reported an invalid energy; inspect {result_path}") from exc
+    if not math.isfinite(energy):
+        raise RuntimeError(f"ABINIT did not return a finite energy; inspect {result_path}")
+    versions = re.findall(r"(?m)^\.Version\s+(\S+)\s+of ABINIT\b", text)
+    if len(versions) != 1:
+        raise RuntimeError(f"ABINIT did not report one version; inspect {result_path}")
+    return energy * Hartree, versions[0]
 
 
 def _run_gamess_us(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
@@ -881,8 +993,12 @@ def run_single_point(
     qchem_version = None
     lammps_version = None
     gamess_version = None
+    abinit_version = None
     vasp_result = None
-    if config.engine == "gamess_us":
+    if config.engine == "abinit":
+        energy, abinit_version = _run_abinit(work, output, config, executable)
+        log = output / "abinit.abo"
+    elif config.engine == "gamess_us":
         energy, gamess_version = _run_gamess_us(work, output, config, executable)
         log = output / "gamess.log"
     elif config.engine == "turbomole":
@@ -968,7 +1084,7 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us"):
+    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit"):
         write(output / "geometry.xyz", atoms, format="xyz")
     metadata = output / "metadata.json"
     metadata_data = {
@@ -993,6 +1109,8 @@ def run_single_point(
         metadata_data["lammps_version"] = lammps_version
     if gamess_version is not None:
         metadata_data["gamess_us_version"] = gamess_version
+    if abinit_version is not None:
+        metadata_data["abinit_version"] = abinit_version
     if vasp_result is not None:
         metadata_data["vasp_version"] = vasp_result["vasp_version"]
         metadata_data["vasp_pseudopotentials"] = vasp_result["pseudopotentials"]

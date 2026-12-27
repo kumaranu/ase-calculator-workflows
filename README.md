@@ -3,7 +3,7 @@
 A standalone Python API and CLI for **single-point energies** using ASE
 geometries. The electronic-structure engines are Gaussian, ORCA, NWChem, Psi4,
 PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
-Turbomole, and GAMESS-US. LAMMPS
+Turbomole, GAMESS-US, and ABINIT. LAMMPS
 supports a classical Lennard-Jones model for single-element atomic clusters.
 This is separate from the docking website and can be integrated later. Other
 calculators and workflows are not yet implemented.
@@ -51,6 +51,7 @@ ASE_WORKFLOWS_DFTB_EXECUTABLE=/path/to/dftb+ ASE_WORKFLOWS_DFTB_SLAKO_DIR=/path/
 ASE_WORKFLOWS_QCHEM_EXECUTABLE=/path/to/qchem python -m pytest
 ASE_WORKFLOWS_TURBOMOLE_DEFINE=/path/to/define python -m pytest
 ASE_WORKFLOWS_GAMESS_US_EXECUTABLE=/path/to/rungms python -m pytest
+ASE_WORKFLOWS_ABINIT_EXECUTABLE=/path/to/abinit ASE_WORKFLOWS_ABINIT_PSEUDOS=/path/to/psp8-files python -m pytest
 ASE_WORKFLOWS_LAMMPS_EXECUTABLE=/path/to/lmp python -m pytest
 ```
 
@@ -58,6 +59,8 @@ For the Quantum ESPRESSO integration tests, the UPF directory must contain
 `H.UPF` and `O.UPF`.
 The DFTB+ integration tests require a compatible Slater-Koster set containing
 H-H, H-O, O-H, and O-O parameters, such as mio-1-1.
+The ABINIT tests require compatible scalar-relativistic PBE PSP8 files named
+`H.psp8` and `O.psp8` in the supplied directory.
 
 The optional engine tests include charged and open-shell examples and compare
 HF/STO-3G energies across the HF-capable engines for H, H2, and water. Supply
@@ -130,6 +133,13 @@ ase-single-point --geometry water.xyz --output water-gamess \
   --engine gamess_us --executable /path/to/rungms --method B3LYP --basis 6-31G \
   --charge 0 --multiplicity 1 --nprocs 1
 
+ase-single-point --geometry water.xyz --output water-abinit \
+  --engine abinit --executable /path/to/abinit --method PBE --basis plane-wave \
+  --abinit-vacuum 6 --abinit-cutoff 25 \
+  --abinit-pseudopotential H /path/to/H.psp8 \
+  --abinit-pseudopotential O /path/to/O.psp8 \
+  --charge 0 --multiplicity 1 --nprocs 1
+
 ase-single-point --geometry argon.xyz --output argon-lammps \
   --engine lammps --executable /path/to/lmp --method LJ --basis none \
   --lammps-epsilon 0.0103 --lammps-sigma 3.4 --lammps-cutoff 8.5 \
@@ -178,6 +188,23 @@ Molecules use C1 symmetry; other numerical settings use GAMESS-US defaults.
 Each run uses a distinct job name to reduce scratch-file collisions; configure
 and clean scratch according to your local launcher. Use GAMESS-US directly for
 other basis sets, methods, or numerical settings.
+
+ABINIT uses PBE and a plane-wave basis with a separate norm-conserving PSP8
+pseudopotential for each element. Supply scalar-relativistic PBE potentials
+without spin-orbit projectors, vacuum padding in Angstrom on each side, and a
+plane-wave cutoff in Hartree. The workflow checks the PSP8 header, element
+and valence-electron consistency, not the complete file, its quality, or its
+compatibility with PBE. Select and cite suitable pseudopotentials and converge
+the cell size and cutoff; example values are not universally sufficient.
+
+The molecule is translated into a periodic orthorhombic supercell with
+Gamma-point sampling. Periodic-image interactions remain, and charged cells
+have a compensating background; no finite-size, dipole, or charge correction
+is applied. Only spin-unpolarized singlets and `nprocs=1` are supported.
+Initial atomic charges and magnetic moments are ignored. Symmetry is disabled,
+occupations are fixed, `toldfe` is 1e-8 Hartree, and at most 100 SCF steps are
+used; other numerical settings use ABINIT defaults. Use ABINIT directly for
+spin-polarized calculations, other settings, or other pseudopotential formats.
 
 LAMMPS supports a classical, nonperiodic Lennard-Jones `lj/cut` single-point
 energy for neutral, single-element atomic clusters. Set the method to `LJ`,
@@ -326,6 +353,9 @@ and `energy`, among its other input and output files.
 GAMESS-US writes a uniquely named `gamess_*.inp` and `gamess.log`; metadata
 records its version. The launcher may write additional files to its configured
 scratch locations.
+ABINIT writes `abinit.abi`, `abinit.abo`, `abinit.log`, and copies the
+pseudopotentials to `pseudo/`; metadata records its version. Handle copied
+pseudopotentials according to their respective licenses.
 LAMMPS writes `lammps.in`, `lammps.data`, and `lammps.log`; metadata records
 its version.
 VASP writes its inputs, `OUTCAR`, `vasprun.xml`, `vasp.out`, and a worker log;
@@ -334,9 +364,9 @@ pseudopotential paths. Its output includes a `POTCAR` assembled from your
 licensed files; handle and share it according to your VASP license.
 The engine may create additional files. Metadata is written last; failure can
 leave a partial directory without metadata. Gaussian and ORCA must report
-normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, and LAMMPS; NWChem must report its timing
+normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, ABINIT, and LAMMPS; NWChem must report its timing
 marker, and the Psi4, PySCF, and GPAW Python calls must return successfully. PySCF,
-CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, and Q-Chem must also converge their SCF calculations. All engines must return a
+CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, and ABINIT must also converge their SCF calculations. All engines must return a
 finite energy, but these checks do not establish scientific validity. Check
 the original engine output and convergence.
 
@@ -372,6 +402,10 @@ file paths) to `SinglePointConfig`.
 For DFTB+, set `engine="dftb"` and pass `dftb_slako_dir` and
 `dftb_max_angular_momentum` (a dictionary mapping element symbols to shell
 labels) to `SinglePointConfig`.
+
+For ABINIT, set `engine="abinit"` and pass `abinit_vacuum` (Angstrom),
+`abinit_cutoff` (Hartree), and `abinit_pseudopotentials` (a dictionary
+mapping element symbols to PSP8 file paths) to `SinglePointConfig`.
 
 For LAMMPS, set `engine="lammps"`, `method="LJ"`, and `basis="none"`, and
 pass `lammps_epsilon` (eV), `lammps_sigma`, and `lammps_cutoff` (Angstrom)
