@@ -3,7 +3,7 @@
 A standalone Python API and CLI for **single-point energies** using ASE
 geometries. The electronic-structure engines are Gaussian, ORCA, NWChem, Psi4,
 PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
-Turbomole, GAMESS-US, ABINIT, FHI-aims, and CASTEP. LAMMPS
+Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, and MOPAC. LAMMPS
 supports a classical Lennard-Jones model for single-element atomic clusters.
 This is separate from the docking website and can be integrated later. Other
 calculators and workflows are not yet implemented.
@@ -54,6 +54,7 @@ ASE_WORKFLOWS_GAMESS_US_EXECUTABLE=/path/to/rungms python -m pytest
 ASE_WORKFLOWS_ABINIT_EXECUTABLE=/path/to/abinit ASE_WORKFLOWS_ABINIT_PSEUDOS=/path/to/psp8-files python -m pytest
 ASE_WORKFLOWS_AIMS_EXECUTABLE=/path/to/aims.x ASE_WORKFLOWS_AIMS_SPECIES_DIR=/path/to/species_defaults/light python -m pytest
 ASE_WORKFLOWS_CASTEP_EXECUTABLE=/path/to/castep.serial python -m pytest
+ASE_WORKFLOWS_MOPAC_EXECUTABLE=/path/to/mopac python -m pytest
 ASE_WORKFLOWS_LAMMPS_EXECUTABLE=/path/to/lmp python -m pytest
 ```
 
@@ -151,6 +152,10 @@ ase-single-point --geometry water.xyz --output water-aims \
 ase-single-point --geometry water.xyz --output water-castep \
   --engine castep --executable /path/to/castep.serial --method PBE --basis plane-wave \
   --castep-vacuum 6 --castep-cutoff 500 \
+  --charge 0 --multiplicity 1 --nprocs 1
+
+ase-single-point --geometry water.xyz --output water-mopac \
+  --engine mopac --executable /path/to/mopac --method PM7 --basis none \
   --charge 0 --multiplicity 1 --nprocs 1
 
 ase-single-point --geometry argon.xyz --output argon-lammps \
@@ -253,6 +258,21 @@ reported energy changes, to meet this threshold, and rejects CASTEP's
 SCF-failure marker. It reports the uncorrected final energy in eV.
 Inspect the CASTEP output independently, especially for other convergence
 criteria. Use CASTEP directly for other spin states or numerical settings.
+
+MOPAC requires a separately installed MOPAC 22 or newer executable. This
+workflow supports the PM7, PM6, PM3, and AM1 semiempirical models; use
+`--basis none` and `nprocs=1`. It runs a single SCF calculation on the supplied
+geometry for charged or neutral singlets (RHF) and doublets (UHF).
+Doublets can have spin contamination. Initial atomic charges, magnetic moments,
+velocities, and cell are ignored; other numerical settings use MOPAC defaults.
+Element parameter availability and suitability depend on the chosen model.
+
+For MOPAC, `energy_ev` is the **final heat of formation** from MOPAC,
+converted from kcal/mol to eV per molecule, consistent with ASE for MOPAC
+22 and newer. It is not MOPAC's total electronic energy and should not be
+compared directly to the total energies reported by other engines. Inspect
+the MOPAC output independently, and use MOPAC directly for other methods,
+spin states, or numerical settings.
 
 LAMMPS supports a classical, nonperiodic Lennard-Jones `lj/cut` single-point
 energy for neutral, single-element atomic clusters. Set the method to `LJ`,
@@ -409,6 +429,8 @@ its version. `control.in` includes the supplied species definitions, so
 handle it according to their license.
 CASTEP writes `calculation.cell`, `calculation.param`, `calculation.castep`,
 and `castep.log`; metadata records its version.
+MOPAC writes `calculation.mop`, `calculation.out`, and `mopac.log`; metadata
+records its version and identifies the energy quantity as `heat_of_formation`.
 LAMMPS writes `lammps.in`, `lammps.data`, and `lammps.log`; metadata records
 its version.
 VASP writes its inputs, `OUTCAR`, `vasprun.xml`, `vasp.out`, and a worker log;
@@ -417,9 +439,9 @@ pseudopotential paths. Its output includes a `POTCAR` assembled from your
 licensed files; handle and share it according to your VASP license.
 The engine may create additional files. Metadata is written last; failure can
 leave a partial directory without metadata. Gaussian and ORCA must report
-normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, and LAMMPS; NWChem must report its timing
+normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, and LAMMPS; NWChem must report its timing
 marker, and the Psi4, PySCF, and GPAW Python calls must return successfully. PySCF,
-CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, ABINIT, and FHI-aims must also converge their SCF calculations. All engines must return a
+CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, ABINIT, FHI-aims, and MOPAC must also converge their SCF calculations. All engines must return a
 finite energy, but these checks do not establish scientific validity. Check
 the original engine output and convergence.
 
@@ -465,6 +487,9 @@ For FHI-aims, set `engine="aims"`, `basis="numeric"`, and pass
 
 For CASTEP, set `engine="castep"`, `basis="plane-wave"`, and pass
 `castep_vacuum` (Angstrom) and `castep_cutoff` (eV) to `SinglePointConfig`.
+
+For MOPAC, set `engine="mopac"`, `basis="none"`, and select `PM7`, `PM6`,
+`PM3`, or `AM1` as the method.
 
 For LAMMPS, set `engine="lammps"`, `method="LJ"`, and `basis="none"`, and
 pass `lammps_epsilon` (eV), `lammps_sigma`, and `lammps_cutoff` (Angstrom)

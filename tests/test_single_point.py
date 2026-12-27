@@ -11,7 +11,7 @@ from ase import Atoms
 from ase.calculators.calculator import CalculationFailed
 from ase.constraints import FixAtoms
 from ase.io import read, write
-from ase.units import Hartree, Rydberg
+from ase.units import Hartree, Rydberg, kcal, mol
 import pytest
 
 from ase_calculator_workflows import SinglePointConfig, read_geometry, run_single_point
@@ -740,6 +740,144 @@ Path("abinit.abo").write_text("\\n".join(lines) + "\\n")
     path.write_text(f"#!{sys.executable}\n" + script)
     path.chmod(0o755)
     return str(path)
+
+
+@pytest.fixture
+def fake_mopac(tmp_path):
+    path = tmp_path / "fake mopac"
+    script = """\
+import json
+import os
+from pathlib import Path
+import sys
+
+mode = os.environ.get("FAKE_MOPAC_MODE", "")
+Path("arguments.json").write_text(json.dumps({
+    "args": sys.argv[1:],
+    "threads": [os.environ.get(name) for name in
+                ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
+}))
+if mode == "failure":
+    sys.exit(7)
+if mode == "missing-output":
+    sys.exit(0)
+keywords = Path("calculation.mop").read_text().splitlines()[0].split()
+method = "PM3" if mode == "wrong-method" else keywords[0]
+charge = "99" if mode == "wrong-charge" else next(k.split("=")[1] for k in keywords if k.startswith("CHARGE="))
+version = "21.0" if mode == "old-version" else "23.2.6"
+lines = [
+    f" ** MOPAC v{version} **",
+    f" {method} CALCULATION RESULTS",
+    f" *                 CHARGE ON SYSTEM = {charge}",
+]
+if "DOUBLET" in keywords:
+    beta = 1 if mode == "wrong-spin" else 0
+    lines.extend([" UHF CALCULATION, NO. OF ALPHA ELECTRONS = 1",
+                  f"                  NO. OF BETA  ELECTRONS = {beta}"])
+else:
+    lines.append(" RHF CALCULATION, NO. OF DOUBLY OCCUPIED LEVELS = 1")
+if mode != "wrong-task":
+    lines.append(" 1SCF WAS SPECIFIED, SO BFGS WAS NOT USED")
+if mode != "unconverged":
+    lines.append(" SCF FIELD WAS ACHIEVED")
+value = "NaN" if mode == "nan" else "invalid" if mode == "invalid" else "-31.74841"
+if mode != "missing-energy":
+    lines.append(f" FINAL HEAT OF FORMATION = {value} KCAL/MOL = -132.0 KJ/MOL")
+if mode == "duplicate-energy":
+    lines.append(f" FINAL HEAT OF FORMATION = {value} KCAL/MOL")
+if mode != "missing-termination":
+    lines.append(" * JOB ENDED NORMALLY *")
+Path("calculation.out").write_text("\\n".join(lines) + "\\n")
+"""
+    path.write_text(f"#!{sys.executable}\n" + script)
+    path.chmod(0o755)
+    return str(path)
+
+
+def mopac_config(program, **overrides):
+    values = dict(method="PM7", basis="none", nprocs=1)
+    values.update(overrides)
+    return config("mopac", program, **values)
+
+
+@pytest.mark.parametrize("method", ["PM7", "PM6", "PM3", "AM1"])
+def test_mopac_single_point(tmp_path, water, fake_mopac, method):
+    water.positions += [2.0, -3.0, 4.0]
+    water.set_initial_charges([0.3, -0.1, -0.2])
+    water.set_initial_magnetic_moments([1, 0, 0])
+    original = water.copy()
+    result = run_single_point(
+        water, tmp_path / "run with spaces",
+        mopac_config(fake_mopac, method=method, charge=1, multiplicity=2),
+    )
+    lines = (result.output_dir / "calculation.mop").read_text().splitlines()
+    assert lines[0].split() == [method, "1SCF", "XYZ", "CHARGE=1", "UHF", "DOUBLET"]
+    for symbol, position, line in zip(water.get_chemical_symbols(), water.positions, lines[3:]):
+        words = line.split()
+        assert words[0] == symbol
+        assert [float(words[i]) for i in (1, 3, 5)] == pytest.approx(position)
+        assert [words[i] for i in (2, 4, 6)] == ["0", "0", "0"]
+    assert json.loads((result.output_dir / "arguments.json").read_text()) == {
+        "args": ["calculation.mop"], "threads": ["1"] * 3,
+    }
+    assert result.energy_ev == pytest.approx(-31.74841 * kcal / mol)
+    metadata = json.loads(result.metadata.read_text())
+    assert metadata["mopac_version"] == "23.2.6"
+    assert metadata["mopac_energy_quantity"] == "heat_of_formation"
+    assert water.positions == pytest.approx(original.positions)
+    assert water.get_initial_charges() == pytest.approx(original.get_initial_charges())
+    assert water.get_initial_magnetic_moments() == pytest.approx(original.get_initial_magnetic_moments())
+    assert water.calc is None
+
+
+@pytest.mark.parametrize("mode,message", [
+    ("failure", "failed"), ("missing-output", "did not produce"),
+    ("missing-termination", "normal termination"), ("unconverged", "SCF convergence"),
+    ("missing-energy", "final heat"), ("duplicate-energy", "final heat"),
+    ("invalid", "invalid heat"), ("nan", "finite heat"), ("old-version", "version 22"),
+    ("wrong-method", "requested calculation"), ("wrong-charge", "requested calculation"),
+    ("wrong-task", "requested calculation"), ("wrong-spin", "spin state"),
+])
+def test_mopac_failures(tmp_path, molecule, fake_mopac, monkeypatch, mode, message):
+    monkeypatch.setenv("FAKE_MOPAC_MODE", mode)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match=message):
+        run_single_point(molecule, output, mopac_config(fake_mopac, charge=1, multiplicity=2))
+    assert not (output / "metadata.json").exists()
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "B3LYP"}, {"basis": "STO-3G"}, {"nprocs": 2},
+    {"multiplicity": 3}, {"charge": 0, "multiplicity": 2},
+])
+def test_mopac_invalid_settings(tmp_path, molecule, fake_mopac, overrides):
+    with pytest.raises(ValueError):
+        run_single_point(molecule, tmp_path / "run", mopac_config(fake_mopac, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+def test_mopac_cli(tmp_path, molecule, fake_mopac, capsys):
+    xyz = tmp_path / "h2.xyz"
+    write(xyz, molecule)
+    assert main(["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+                 "--engine", "mopac", "--executable", fake_mopac, "--method", "PM7",
+                 "--basis", "none", "--charge", "0", "--multiplicity", "1"]) == 0
+    assert "Energy:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("symbols,positions,charge,multiplicity,expected", [
+    ("H2", [[0, 0, 0], [0, 0, 0.74]], 0, 1, -31.74841),
+    ("H", [[0, 0, 0]], 0, 2, 52.10200),
+    ("OH2", [[0, 0, 0], [0, 0.76, 0.59], [0, -0.76, 0.59]], 1, 2, 217.10127),
+])
+def test_installed_mopac(tmp_path, symbols, positions, charge, multiplicity, expected):
+    program = os.environ.get("ASE_WORKFLOWS_MOPAC_EXECUTABLE")
+    if not program:
+        pytest.skip("Set ASE_WORKFLOWS_MOPAC_EXECUTABLE to run MOPAC integration tests")
+    atoms = Atoms(symbols, positions=positions)
+    result = run_single_point(atoms, tmp_path / "run", mopac_config(program, charge=charge, multiplicity=multiplicity))
+    assert result.energy_ev / (kcal / mol) == pytest.approx(expected, abs=1e-2)
+    assert json.loads(result.metadata.read_text())["mopac_version"]
 
 
 @pytest.fixture
