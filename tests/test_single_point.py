@@ -136,6 +136,37 @@ dft = SimpleNamespace(RKS=lambda mol: Solver(mol, "RKS"),
                       UKS=lambda mol: Solver(mol, "UKS"))
 """
 
+FAKE_GPAW = """\
+import json
+import os
+from ase.calculators.calculator import Calculator, all_changes
+
+__version__ = "test-gpaw"
+
+class GPAW(Calculator):
+    implemented_properties = ["energy", "magmom"]
+
+    def __init__(self, **kwargs):
+        super().__init__()
+        self.settings = kwargs
+
+    def calculate(self, atoms=None, properties=None, system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        if os.environ.get("FAKE_GPAW_FAIL"):
+            raise RuntimeError("simulated GPAW SCF failure")
+        with open(self.settings["txt"], "w") as out:
+            json.dump({"settings": self.settings,
+                       "positions": atoms.positions.tolist(),
+                       "cell": atoms.cell.lengths().tolist(),
+                       "pbc": atoms.pbc.tolist(),
+                       "moments": atoms.get_initial_magnetic_moments().tolist(),
+                       "threads": [os.environ.get(name) for name in
+                                   ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")]}, out)
+        self.results = {"energy": float(os.environ.get("FAKE_GPAW_ENERGY", "-5.25")),
+                        "magmom": float(os.environ.get("FAKE_GPAW_MOMENT",
+                                                       str(sum(atoms.get_initial_magnetic_moments()))))}
+"""
+
 FAKE_XTB = """\
 import json
 import os
@@ -781,6 +812,151 @@ def fake_pyscf(tmp_path, monkeypatch):
     monkeypatch.setenv("PYTHONPATH", str(tmp_path), prepend=os.pathsep)
 
 
+@pytest.fixture
+def fake_gpaw(tmp_path, monkeypatch):
+    (tmp_path / "gpaw.py").write_text(FAKE_GPAW)
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path), prepend=os.pathsep)
+
+
+def gpaw_config(program, **overrides):
+    values = dict(method="PBE", basis="grid", gpaw_vacuum=6.0, gpaw_grid_spacing=0.2)
+    values.update(overrides)
+    return config("gpaw", program, **values)
+
+
+@pytest.mark.parametrize("charge,multiplicity", [(0, 1), (1, 2)])
+def test_gpaw_worker_settings(tmp_path, molecule, fake_gpaw, monkeypatch, charge, multiplicity):
+    molecule.positions += [5.0, -3.0, 2.0]
+    original = molecule.positions.copy()
+    molecule.set_initial_magnetic_moments([3, -3])
+    monkeypatch.setenv("OMP_NUM_THREADS", "97")
+    result = run_single_point(
+        molecule, tmp_path / "run with spaces",
+        gpaw_config(sys.executable, charge=charge, multiplicity=multiplicity),
+    )
+    recorded = json.loads((result.output_dir / "gpaw.log").read_text())
+    settings = recorded["settings"]
+    assert settings["mode"] == "fd" and settings["xc"] == "PBE"
+    assert settings["h"] == 0.2 and settings["charge"] == charge
+    assert settings["spinpol"] is (multiplicity > 1)
+    assert settings["occupations"] == {
+        "name": "fermi-dirac", "width": 0.0,
+        **({"fixmagmom": True} if multiplicity > 1 else {}),
+    }
+    assert recorded["cell"] == pytest.approx([12, 12, 12.74])
+    assert recorded["positions"][0] == pytest.approx([6, 6, 6])
+    assert recorded["pbc"] == [False, False, False]
+    assert sum(recorded["moments"]) == pytest.approx(multiplicity - 1)
+    assert recorded["threads"] == ["2"] * 3 and os.environ["OMP_NUM_THREADS"] == "97"
+    assert result.energy_ev == pytest.approx(-5.25)
+    assert json.loads(result.metadata.read_text())["gpaw_version"] == "test-gpaw"
+    assert molecule.positions == pytest.approx(original)
+    assert molecule.get_initial_magnetic_moments().tolist() == [3, -3]
+    assert molecule.calc is None
+
+
+def test_gpaw_charged_multielement_geometry(tmp_path, water, fake_gpaw):
+    result = run_single_point(
+        water, tmp_path / "run",
+        gpaw_config(sys.executable, charge=-1, multiplicity=2),
+    )
+    recorded = json.loads((result.output_dir / "gpaw.log").read_text())
+    assert recorded["settings"]["charge"] == -1
+    assert recorded["settings"]["occupations"]["fixmagmom"] is True
+    assert recorded["cell"] == pytest.approx([12, 13.52, 12.59])
+    assert sum(recorded["moments"]) == pytest.approx(1)
+    assert read_geometry(result.output_dir / "geometry.xyz").positions == pytest.approx(water.positions)
+
+
+@pytest.mark.parametrize("variable,value,message", [
+    ("FAKE_GPAW_FAIL", "1", "simulated GPAW SCF failure"),
+    ("FAKE_GPAW_ENERGY", "nan", "finite energy"),
+    ("FAKE_GPAW_MOMENT", "0", "spin projection"),
+])
+def test_gpaw_worker_failure_is_reported(tmp_path, molecule, fake_gpaw, monkeypatch,
+                                         variable, value, message):
+    monkeypatch.setenv(variable, value)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="GPAW worker failed"):
+        run_single_point(molecule, output, gpaw_config(sys.executable, charge=1, multiplicity=2))
+    assert message in (output / "gpaw-worker.log").read_text()
+    assert not (output / "metadata.json").exists()
+
+
+@pytest.mark.parametrize("overrides,message", [
+    ({"method": "HF"}, "PBE"),
+    ({"basis": "plane-wave"}, "grid"),
+    ({"gpaw_vacuum": None}, "gpaw_vacuum"),
+    ({"gpaw_vacuum": float("inf")}, "gpaw_vacuum"),
+    ({"gpaw_grid_spacing": 0}, "gpaw_grid_spacing"),
+    ({"gpaw_grid_spacing": float("nan")}, "gpaw_grid_spacing"),
+])
+def test_gpaw_invalid_settings_are_rejected(tmp_path, molecule, overrides, message):
+    output = tmp_path / "run"
+    with pytest.raises(ValueError, match=message):
+        run_single_point(molecule, output, gpaw_config(sys.executable, **overrides))
+    assert not output.exists()
+
+
+def test_gpaw_options_are_rejected_for_other_engines(tmp_path, molecule):
+    output = tmp_path / "run"
+    with pytest.raises(ValueError, match="GPAW-specific"):
+        run_single_point(molecule, output, config("pyscf", sys.executable, gpaw_vacuum=6))
+    assert not output.exists()
+
+
+def test_gpaw_cli(tmp_path, fake_gpaw, capsys):
+    xyz = tmp_path / "h2.xyz"
+    xyz.write_text("2\nhydrogen\nH 0 0 0\nH 0 0 0.74\n")
+    args = ["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+            "--engine", "gpaw", "--executable", sys.executable, "--method", "PBE",
+            "--basis", "grid", "--gpaw-vacuum", "6", "--gpaw-grid-spacing", "0.2",
+            "--charge", "0", "--multiplicity", "1"]
+    assert main(args) == 0
+    assert "Energy:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("symbols,positions,charge,multiplicity", [
+    ("H2", [[0, 0, 0], [0, 0, 0.74]], 0, 1),
+    ("H2", [[0, 0, 0], [0, 0, 0.74]], 1, 2),
+    ("O2", [[0, 0, 0], [0, 0, 1.21]], 0, 3),
+    ("OH2", [[0, 0, 0], [0, 0.76, 0.59], [0, -0.76, 0.59]], -1, 2),
+])
+def test_installed_gpaw_matches_direct_calculation(tmp_path, symbols, positions, charge, multiplicity):
+    python = os.environ.get("ASE_WORKFLOWS_GPAW_PYTHON")
+    if not python:
+        pytest.skip("Set ASE_WORKFLOWS_GPAW_PYTHON to a Python with ASE and GPAW")
+    result = run_single_point(
+        Atoms(symbols, positions=positions), tmp_path / "run",
+        gpaw_config(python, gpaw_vacuum=4.0, gpaw_grid_spacing=0.3,
+                    charge=charge, multiplicity=multiplicity, nprocs=1),
+    )
+    direct = """
+import json
+from ase import Atoms
+from gpaw import GPAW
+atoms = Atoms(SYMBOLS, positions=POSITIONS)
+atoms.center(vacuum=4.0)
+atoms.set_initial_magnetic_moments([SPIN / len(atoms)] * len(atoms))
+occ = {'name': 'fermi-dirac', 'width': 0.0}
+if SPIN:
+    occ['fixmagmom'] = True
+atoms.calc = GPAW(mode='fd', xc='PBE', h=0.3, charge=CHARGE,
+                  spinpol=bool(SPIN), occupations=occ, symmetry='off', txt=None)
+energy = atoms.get_potential_energy()
+print(json.dumps({'energy': energy, 'moment': atoms.get_magnetic_moment() if SPIN else 0}))
+""".replace("SYMBOLS", repr(symbols)).replace("POSITIONS", repr(positions))
+    direct = direct.replace("SPIN", str(multiplicity - 1)).replace("CHARGE", str(charge))
+    env = os.environ.copy()
+    env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    process = subprocess.run(
+        [python, "-c", direct], cwd=tmp_path, env=env, text=True, capture_output=True, check=True,
+    )
+    reference = json.loads(process.stdout.splitlines()[-1])
+    assert result.energy_ev == pytest.approx(reference["energy"], abs=1e-6)
+    assert reference["moment"] == pytest.approx(multiplicity - 1, abs=1e-6)
+
+
 @pytest.mark.parametrize("method,symbols,charge,multiplicity,reference,xc", [
     ("HF", "H2", 0, 1, "RHF", None),
     ("HF", "He", 1, 2, "UHF", None),
@@ -1162,6 +1338,7 @@ def test_installed_nwchem_dft_reference(tmp_path, method, charge, multiplicity, 
     ("cp2k", {"method": "PBE", "cp2k_vacuum": 6, "cp2k_cutoff": 400, "cp2k_potential": "GTH-PBE"}),
     ("vasp", {"method": "PBE", "basis": "plane-wave", "vasp_vacuum": 6,
               "vasp_cutoff": 400, "vasp_setups": "minimal"}),
+    ("gpaw", {"method": "PBE", "basis": "grid", "gpaw_vacuum": 6, "gpaw_grid_spacing": 0.2}),
 ])
 @pytest.mark.parametrize("geometry_problem", ["empty", "nonfinite", "periodic", "constrained"])
 def test_all_engines_reject_invalid_geometry_before_creating_output(tmp_path, engine, overrides, geometry_problem):
