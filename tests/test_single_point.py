@@ -89,6 +89,49 @@ def energy(method, molecule):
     return float(os.environ.get("FAKE_PSI4_ENERGY", "-1.1"))
 """
 
+FAKE_PYSCF = """\
+import json
+import os
+from types import SimpleNamespace
+
+__version__ = "test-pyscf"
+settings = {}
+
+def num_threads(count):
+    settings["threads"] = count
+
+class Molecule:
+    def __init__(self, atom, basis, charge, spin, unit, output, verbose):
+        self.atom = [(symbol, [float(x) for x in position]) for symbol, position in atom]
+        self.basis = basis
+        self.charge = charge
+        self.spin = spin
+        self.unit = unit
+        self.stdout = open(output, "w")
+
+class Solver:
+    def __init__(self, molecule, reference):
+        self.molecule = molecule
+        self.reference = reference
+        self.converged = not os.environ.get("FAKE_PYSCF_UNCONVERGED")
+        self.xc = None
+
+    def kernel(self):
+        mol = self.molecule
+        mol.stdout.write(json.dumps({"reference": self.reference, "xc": self.xc,
+                                    "basis": mol.basis, "charge": mol.charge,
+                                    "spin": mol.spin, "unit": mol.unit,
+                                    "atom": mol.atom, "threads": settings["threads"]}))
+        return float(os.environ.get("FAKE_PYSCF_ENERGY", "-1.1"))
+
+gto = SimpleNamespace(M=Molecule)
+lib = SimpleNamespace(num_threads=num_threads)
+scf = SimpleNamespace(RHF=lambda mol: Solver(mol, "RHF"),
+                      UHF=lambda mol: Solver(mol, "UHF"))
+dft = SimpleNamespace(RKS=lambda mol: Solver(mol, "RKS"),
+                      UKS=lambda mol: Solver(mol, "UKS"))
+"""
+
 
 @pytest.fixture
 def molecule():
@@ -113,6 +156,104 @@ def config(engine_name, program, **overrides):
 def fake_psi4(tmp_path, monkeypatch):
     (tmp_path / "psi4.py").write_text(FAKE_PSI4)
     monkeypatch.setenv("PYTHONPATH", str(tmp_path), prepend=os.pathsep)
+
+
+@pytest.fixture
+def fake_pyscf(tmp_path, monkeypatch):
+    (tmp_path / "pyscf.py").write_text(FAKE_PYSCF)
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path), prepend=os.pathsep)
+
+
+@pytest.mark.parametrize("method,symbols,charge,multiplicity,reference,xc", [
+    ("HF", "H2", 0, 1, "RHF", None),
+    ("HF", "He", 1, 2, "UHF", None),
+    ("pbe", "H2", 0, 1, "RKS", "PBE"),
+    ("B3LYP", "H", 0, 2, "UKS", "B3LYP"),
+])
+def test_pyscf_worker_settings(tmp_path, fake_pyscf, method, symbols, charge,
+                               multiplicity, reference, xc):
+    atoms = Atoms(symbols)
+    atoms.positions = [[0, 0, index * 0.74] for index in range(len(atoms))]
+    atoms.set_initial_magnetic_moments([1] * len(atoms))
+    result = run_single_point(
+        atoms, tmp_path / "run with spaces",
+        config("pyscf", sys.executable, method=method, charge=charge,
+               multiplicity=multiplicity),
+    )
+    recorded = json.loads((result.output_dir / "pyscf.log").read_text())
+    metadata = json.loads(result.metadata.read_text())
+    assert recorded["reference"] == reference
+    assert recorded["xc"] == xc
+    assert recorded["charge"] == charge
+    assert recorded["spin"] == multiplicity - 1
+    assert recorded["basis"] == "STO-3G"
+    assert recorded["threads"] == 2
+    assert recorded["unit"] == "Angstrom"
+    assert len(recorded["atom"]) == len(atoms)
+    assert result.energy_ev == pytest.approx(-1.1 * Hartree)
+    assert metadata["pyscf_version"] == "test-pyscf"
+    assert metadata["resolved_executable"] == str(Path(sys.executable).absolute())
+    assert atoms.calc is None
+    assert atoms.get_initial_magnetic_moments().tolist() == [1] * len(atoms)
+
+
+@pytest.mark.parametrize("variable,value,message", [
+    ("FAKE_PYSCF_UNCONVERGED", "1", "did not converge"),
+    ("FAKE_PYSCF_ENERGY", "nan", "finite energy"),
+])
+def test_pyscf_worker_failure_is_reported(tmp_path, molecule, fake_pyscf, monkeypatch,
+                                          variable, value, message):
+    monkeypatch.setenv(variable, value)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="PySCF worker failed"):
+        run_single_point(molecule, output, config("pyscf", sys.executable))
+    assert message in (output / "pyscf-worker.log").read_text()
+    assert not (output / "metadata.json").exists()
+
+
+def test_pyscf_unsupported_method_is_rejected(tmp_path, molecule):
+    output = tmp_path / "run"
+    with pytest.raises(ValueError, match="PySCF method"):
+        run_single_point(molecule, output, config("pyscf", sys.executable, method="MP2"))
+    assert not output.exists()
+
+
+def test_pyscf_cli(tmp_path, fake_pyscf, capsys):
+    xyz = tmp_path / "h2.xyz"
+    xyz.write_text("2\nhydrogen\nH 0 0 0\nH 0 0 0.74\n")
+    args = ["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+            "--engine", "pyscf", "--executable", sys.executable, "--method", "HF",
+            "--basis", "STO-3G", "--charge", "0", "--multiplicity", "1"]
+    assert main(args) == 0
+    assert "Energy:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("method,symbols,charge,multiplicity,energy_hartree", [
+    ("HF", "H2", 0, 1, -1.1167593),
+    ("HF", "H", 0, 2, -0.4665818),
+    ("HF", "He", 1, 2, -1.9317485),
+    ("PBE", "H2", 0, 1, -1.1520728),
+    ("B3LYP", "H", 0, 2, -0.4675326),
+])
+def test_installed_pyscf(tmp_path, method, symbols, charge, multiplicity, energy_hartree):
+    python = os.environ.get("ASE_WORKFLOWS_PYSCF_PYTHON")
+    if not python:
+        pytest.skip("Set ASE_WORKFLOWS_PYSCF_PYTHON to a Python with ASE and PySCF")
+    atoms = Atoms(symbols)
+    atoms.positions = [[0, 0, index * 0.74] for index in range(len(atoms))]
+    result = run_single_point(
+        atoms, tmp_path / "run",
+        config("pyscf", python, method=method, charge=charge,
+               multiplicity=multiplicity, nprocs=1),
+    )
+    assert result.energy_ev / Hartree == pytest.approx(energy_hartree, abs=1e-4)
+    log = (result.output_dir / "pyscf.log").read_text()
+    assert "converged SCF energy" in log
+    assert f"[INPUT] charge = {charge}" in log
+    assert f"[INPUT] spin (= nelec alpha-beta = 2S) = {multiplicity - 1}" in log
+    if method != "HF":
+        assert f"XC functionals = {method}" in log
+    assert (result.output_dir / "pyscf.chk").exists()
 
 
 @pytest.mark.parametrize("symbols,charge,multiplicity,reference", [
