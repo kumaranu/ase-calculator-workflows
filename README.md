@@ -28,6 +28,8 @@ executable path or name on PATH. xTB must support `--json`; GFN0-xTB may require
 parameter directory in `XTBPATH`. For Psi4 or PySCF, supply the path to a
 Python interpreter with ASE and the chosen engine installed; for Psi4 this
 is not the Psi4 command-line executable. Tests normally use simulated engines.
+GitHub Actions runs these tests on Python 3.10 through 3.14; tests requiring
+installed calculator engines are skipped in CI.
 To also run the small integration tests:
 
 ```bash
