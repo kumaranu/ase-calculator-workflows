@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 
+import ase
 from ase import Atoms
 from ase.calculators.calculator import CalculationFailed
 from ase.constraints import FixAtoms
@@ -739,6 +740,181 @@ Path("abinit.abo").write_text("\\n".join(lines) + "\\n")
     path.write_text(f"#!{sys.executable}\n" + script)
     path.chmod(0o755)
     return str(path)
+
+
+@pytest.fixture
+def fake_aims(tmp_path):
+    path = tmp_path / "fake aims"
+    script = """\
+import json
+import os
+from pathlib import Path
+import sys
+
+mode = os.environ.get("FAKE_AIMS_MODE", "")
+Path("arguments.json").write_text(json.dumps({
+    "args": sys.argv[1:],
+    "threads": [os.environ.get(name) for name in
+                ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
+}))
+if mode == "failure":
+    sys.exit(7)
+if mode == "sample-output":
+    print("  FHI-aims version : 241121")
+    print(Path(os.environ["FAKE_AIMS_SAMPLE"]).read_text())
+    sys.exit(0)
+if mode == "old-version":
+    print("  Invoking FHI-aims ...\\n  Version 090214")
+elif mode != "missing-version":
+    print("  FHI-aims version : 241121")
+print("  | Total energy uncorrected      : -100.0 eV")
+if mode != "unconverged":
+    print("  Self-consistency cycle converged.")
+energy = "NaN" if mode == "nan" else "invalid" if mode == "invalid" else "-101.2500000000"
+if mode != "missing-energy":
+    print(f"  | Total energy uncorrected      : {energy} eV")
+if mode != "missing-termination":
+    print("  Have a nice day.")
+if mode == "late-error":
+    print("\\n" * 6 + "Error after completion")
+"""
+    path.write_text(f"#!{sys.executable}\n" + script)
+    path.chmod(0o755)
+    return str(path)
+
+
+@pytest.fixture
+def aims_species(tmp_path):
+    directory = tmp_path / "species defaults"
+    directory.mkdir()
+    for symbol, number in (("H", 1), ("O", 8)):
+        (directory / f"{number:02}_{symbol}_default").write_text(
+            f"# test species\nspecies {symbol}\n nucleus {number}\n"
+            " valence 1 s 1.0\n"
+        )
+    return str(directory)
+
+
+def aims_config(program, species_dir, **overrides):
+    values = dict(method="PBE", basis="numeric", nprocs=1, aims_species_dir=species_dir)
+    values.update(overrides)
+    return config("aims", program, **values)
+
+
+def test_aims_single_point(tmp_path, water, fake_aims, aims_species):
+    water.positions += [5.0, -3.0, 2.0]
+    water.set_cell([[3, 0, 0], [1, 4, 0], [0, 0, 5]])
+    water.set_initial_charges([0.3, -0.1, -0.2])
+    water.set_initial_magnetic_moments([2, 1, 1])
+    water.set_velocities([[1, 2, 3]] * len(water))
+    original = water.copy()
+    result = run_single_point(water, tmp_path / "run with spaces", aims_config(fake_aims, aims_species))
+    control = (result.output_dir / "control.in").read_text()
+    for pattern in (r"^xc\s+pbe$", r"^spin\s+none$", r"^charge\s+0$",
+                    r"^relativistic\s+atomic_zora scalar$", r"^occupation_type\s+integer$",
+                    r"^sc_iter_limit\s+100$", r"^\s*species\s+O$", r"^\s*species\s+H$"):
+        assert re.search(pattern, control, re.M)
+    geometry = (result.output_dir / "geometry.in").read_text()
+    assert "initial_charge" not in geometry and "initial_moment" not in geometry
+    assert "velocity" not in geometry and "lattice_vector" not in geometry
+    recorded = read(result.output_dir / "geometry.in", format="aims")
+    assert recorded.get_chemical_symbols() == ["O", "H", "H"]
+    assert recorded.positions == pytest.approx(original.positions)
+    assert json.loads((result.output_dir / "arguments.json").read_text()) == {
+        "args": [], "threads": ["1"] * 3,
+    }
+    assert result.energy_ev == pytest.approx(-101.25)
+    metadata = json.loads(result.metadata.read_text())
+    assert metadata["aims_version"] == "241121"
+    assert metadata["settings"]["aims_species_dir"] == aims_species
+    assert water.positions == pytest.approx(original.positions)
+    assert water.get_initial_charges() == pytest.approx(original.get_initial_charges())
+    assert water.get_initial_magnetic_moments() == pytest.approx(original.get_initial_magnetic_moments())
+    assert water.calc is None
+
+
+@pytest.mark.parametrize("mode,message", [
+    ("failure", "failed"), ("missing-termination", "normal termination"),
+    ("late-error", "normal termination"), ("unconverged", "SCF convergence"),
+    ("missing-energy", "final total energy"), ("invalid", "invalid energy"),
+    ("nan", "finite energy"), ("missing-version", "version"),
+])
+def test_aims_failures(tmp_path, molecule, fake_aims, aims_species, monkeypatch, mode, message):
+    monkeypatch.setenv("FAKE_AIMS_MODE", mode)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match=message):
+        run_single_point(molecule, output, aims_config(fake_aims, aims_species))
+    assert not (output / "metadata.json").exists()
+
+
+def test_aims_older_version_header(tmp_path, molecule, fake_aims, aims_species, monkeypatch):
+    monkeypatch.setenv("FAKE_AIMS_MODE", "old-version")
+    result = run_single_point(molecule, tmp_path / "run", aims_config(fake_aims, aims_species))
+    assert json.loads(result.metadata.read_text())["aims_version"] == "090214"
+
+
+def test_aims_ase_reference_output(tmp_path, water, fake_aims, aims_species, monkeypatch):
+    sample = Path(ase.__file__).parent / "test" / "testdata" / "aims" / "singlepoint.out"
+    if not sample.is_file():
+        pytest.skip("ASE reference output is not installed")
+    monkeypatch.setenv("FAKE_AIMS_MODE", "sample-output")
+    monkeypatch.setenv("FAKE_AIMS_SAMPLE", str(sample))
+    result = run_single_point(water, tmp_path / "run", aims_config(fake_aims, aims_species))
+    assert result.energy_ev == pytest.approx(read(sample, format="aims-output").get_potential_energy())
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "HF"}, {"basis": "grid"}, {"nprocs": 2}, {"charge": 2},
+    {"charge": 1, "multiplicity": 2}, {"aims_species_dir": None},
+    {"aims_species_dir": "/missing-species"},
+])
+def test_aims_invalid_settings(tmp_path, molecule, fake_aims, aims_species, overrides):
+    with pytest.raises(ValueError):
+        run_single_point(molecule, tmp_path / "run", aims_config(fake_aims, aims_species, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+@pytest.mark.parametrize("content", [
+    "species O\nnucleus 1\n", "species H\nnucleus 8\n",
+    "species H\nnucleus 1\nspecies O\n", "species H\nnucleus 1\nspin collinear\n",
+    "species H\nnucleus nan\n", "species H\n",
+])
+def test_aims_invalid_species(tmp_path, molecule, fake_aims, aims_species, content):
+    (Path(aims_species) / "01_H_default").write_text(content)
+    with pytest.raises(ValueError, match="species file"):
+        run_single_point(molecule, tmp_path / "run", aims_config(fake_aims, aims_species))
+    assert not (tmp_path / "run").exists()
+
+
+def test_aims_options_rejected_for_other_engines(tmp_path, molecule, aims_species):
+    with pytest.raises(ValueError, match="FHI-aims-specific"):
+        run_single_point(molecule, tmp_path / "run", config("orca", sys.executable, aims_species_dir=aims_species))
+
+
+def test_aims_cli(tmp_path, molecule, fake_aims, aims_species, capsys):
+    xyz = tmp_path / "h2.xyz"
+    write(xyz, molecule)
+    assert main(["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+                 "--engine", "aims", "--executable", fake_aims, "--method", "PBE",
+                 "--basis", "numeric", "--charge", "0", "--multiplicity", "1",
+                 "--aims-species-dir", aims_species]) == 0
+    assert "Energy:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("symbols,positions", [
+    ("H2", [[0, 0, 0], [0, 0, 0.74]]),
+    ("OH2", [[0, 0, 0], [0, 0.76, 0.59], [0, -0.76, 0.59]]),
+])
+def test_installed_aims(tmp_path, symbols, positions):
+    program = os.environ.get("ASE_WORKFLOWS_AIMS_EXECUTABLE")
+    species_dir = os.environ.get("ASE_WORKFLOWS_AIMS_SPECIES_DIR")
+    if not program or not species_dir:
+        pytest.skip("Set ASE_WORKFLOWS_AIMS_EXECUTABLE and ASE_WORKFLOWS_AIMS_SPECIES_DIR")
+    atoms = Atoms(symbols, positions=positions)
+    result = run_single_point(atoms, tmp_path / "run", aims_config(program, species_dir))
+    assert math.isfinite(result.energy_ev)
+    assert json.loads(result.metadata.read_text())["aims_version"]
+    assert atoms.positions.tolist() == positions and atoms.calc is None
 
 
 @pytest.fixture

@@ -24,6 +24,7 @@ from ase.calculators.nwchem import NWChem
 from ase.calculators.orca import ORCA, OrcaProfile
 from ase.calculators.turbomole.parameters import TurbomoleParameters
 from ase.io import read, write
+from ase.io.aims import write_control
 from ase.units import Bohr, Hartree, Rydberg
 
 
@@ -64,6 +65,7 @@ class SinglePointConfig:
     abinit_vacuum: float | None = None
     abinit_cutoff: float | None = None
     abinit_pseudopotentials: dict[str, str] | None = None
+    aims_species_dir: str | None = None
 
 
 @dataclass(frozen=True)
@@ -102,8 +104,8 @@ def _validate_positive_setting(config: SinglePointConfig, name: str) -> None:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit"):
-        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, or abinit.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims"):
+        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, or aims.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -113,6 +115,31 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             raise ValueError(f"{name} must be an integer.")
     if config.multiplicity < 1 or config.nprocs < 1:
         raise ValueError("Multiplicity and nprocs must be positive.")
+    if config.engine == "aims":
+        if config.method.upper() != "PBE" or config.basis.lower() != "numeric":
+            raise ValueError("FHI-aims requires PBE and the 'numeric' basis.")
+        if config.nprocs != 1 or config.charge != 0 or config.multiplicity != 1:
+            raise ValueError("FHI-aims currently supports only neutral singlets with nprocs=1.")
+        if not isinstance(config.aims_species_dir, str) or not Path(config.aims_species_dir).is_dir():
+            raise ValueError("FHI-aims requires an existing species_defaults directory.")
+        for symbol, number in dict(zip(atoms.get_chemical_symbols(), atoms.numbers)).items():
+            path = Path(config.aims_species_dir) / f"{number:02}_{symbol}_default"
+            try:
+                lines = [line.split("#", 1)[0].split() for line in path.read_text().splitlines()]
+                directives = [line for line in lines if line]
+                species = [line[1:] for line in directives if line[0].lower() == "species"]
+                nuclei = [line[1:] for line in directives if line[0].lower() == "nucleus"]
+                if species != [[symbol]] or len(nuclei) != 1 or len(nuclei[0]) != 1 or float(nuclei[0][0]) != number:
+                    raise ValueError("Species or nuclear charge does not match")
+                if any(line[0].lower() in {
+                    "xc", "charge", "spin", "relativistic", "occupation_type", "k_grid",
+                    "relax_geometry", "include", "include_spin_orbit", "sc_iter_limit",
+                } for line in directives):
+                    raise ValueError("Global calculation setting in species file")
+            except (OSError, UnicodeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"Invalid FHI-aims species file for {symbol}: {path}") from exc
+    elif config.aims_species_dir is not None:
+        raise ValueError("FHI-aims-specific options can only be used with the aims engine.")
     if config.engine == "gamess_us":
         if config.nprocs != 1:
             raise ValueError("GAMESS-US currently supports only nprocs=1.")
@@ -374,7 +401,56 @@ def _settings(config: SinglePointConfig) -> dict:
     if config.engine != "abinit":
         for name in ("abinit_vacuum", "abinit_cutoff", "abinit_pseudopotentials"):
             del settings[name]
+    if config.engine != "aims":
+        del settings["aims_species_dir"]
     return settings
+
+
+def _run_aims(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
+    assert config.aims_species_dir is not None
+    write(output / "geometry.xyz", atoms, format="xyz")
+    atoms.set_initial_charges(None)
+    atoms.set_initial_magnetic_moments(None)
+    write(output / "geometry.in", atoms, format="aims", write_velocities=False)
+    write_control(output / "control.in", atoms, {
+        "xc": "pbe", "spin": "none", "charge": 0,
+        "relativistic": "atomic_zora scalar", "occupation_type": "integer",
+        "sc_iter_limit": 100, "species_dir": config.aims_species_dir,
+    })
+    log_path = output / "aims.out"
+    env = os.environ.copy()
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        env[name] = "1"
+    with log_path.open("w") as log:
+        try:
+            subprocess.run([str(executable)], cwd=output, env=env,
+                           stdout=log, stderr=subprocess.STDOUT, check=True)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"FHI-aims failed; inspect {log_path}") from exc
+    text = log_path.read_text(errors="replace")
+    if "Have a nice day." not in [line.strip() for line in text.splitlines()[-5:]]:
+        raise RuntimeError(f"FHI-aims did not report normal termination; inspect {log_path}")
+    convergence = "Self-consistency cycle converged."
+    if text.count(convergence) != 1:
+        raise RuntimeError(f"FHI-aims did not report SCF convergence; inspect {log_path}")
+    energies = re.findall(
+        r"(?m)^\s*\|\s*Total energy uncorrected\s*:\s*(\S+)\s+eV\s*$",
+        text.split(convergence, 1)[1],
+    )
+    if len(energies) != 1:
+        raise RuntimeError(f"FHI-aims did not report one final total energy; inspect {log_path}")
+    try:
+            energy = float(energies[0].replace("D", "E").replace("d", "e"))
+    except ValueError as exc:
+        raise RuntimeError(f"FHI-aims reported an invalid energy; inspect {log_path}") from exc
+    if not math.isfinite(energy):
+        raise RuntimeError(f"FHI-aims did not return a finite energy; inspect {log_path}")
+    versions = re.findall(r"(?m)^\s*FHI-aims version\s*:\s*(\S+)", text)
+    if not versions:
+        versions = re.findall(r"(?m)^\s*Invoking FHI-aims \.\.\.\s*\n\s*Version\s+(\S+)", text)
+    if len(versions) != 1:
+        raise RuntimeError(f"FHI-aims did not report one version; inspect {log_path}")
+    return energy, versions[0]
 
 
 def _run_abinit(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
@@ -994,8 +1070,12 @@ def run_single_point(
     lammps_version = None
     gamess_version = None
     abinit_version = None
+    aims_version = None
     vasp_result = None
-    if config.engine == "abinit":
+    if config.engine == "aims":
+        energy, aims_version = _run_aims(work, output, config, executable)
+        log = output / "aims.out"
+    elif config.engine == "abinit":
         energy, abinit_version = _run_abinit(work, output, config, executable)
         log = output / "abinit.abo"
     elif config.engine == "gamess_us":
@@ -1084,7 +1164,7 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit"):
+    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims"):
         write(output / "geometry.xyz", atoms, format="xyz")
     metadata = output / "metadata.json"
     metadata_data = {
@@ -1111,6 +1191,8 @@ def run_single_point(
         metadata_data["gamess_us_version"] = gamess_version
     if abinit_version is not None:
         metadata_data["abinit_version"] = abinit_version
+    if aims_version is not None:
+        metadata_data["aims_version"] = aims_version
     if vasp_result is not None:
         metadata_data["vasp_version"] = vasp_result["vasp_version"]
         metadata_data["vasp_pseudopotentials"] = vasp_result["pseudopotentials"]

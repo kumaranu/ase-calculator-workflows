@@ -3,7 +3,7 @@
 A standalone Python API and CLI for **single-point energies** using ASE
 geometries. The electronic-structure engines are Gaussian, ORCA, NWChem, Psi4,
 PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
-Turbomole, GAMESS-US, and ABINIT. LAMMPS
+Turbomole, GAMESS-US, ABINIT, and FHI-aims. LAMMPS
 supports a classical Lennard-Jones model for single-element atomic clusters.
 This is separate from the docking website and can be integrated later. Other
 calculators and workflows are not yet implemented.
@@ -52,6 +52,7 @@ ASE_WORKFLOWS_QCHEM_EXECUTABLE=/path/to/qchem python -m pytest
 ASE_WORKFLOWS_TURBOMOLE_DEFINE=/path/to/define python -m pytest
 ASE_WORKFLOWS_GAMESS_US_EXECUTABLE=/path/to/rungms python -m pytest
 ASE_WORKFLOWS_ABINIT_EXECUTABLE=/path/to/abinit ASE_WORKFLOWS_ABINIT_PSEUDOS=/path/to/psp8-files python -m pytest
+ASE_WORKFLOWS_AIMS_EXECUTABLE=/path/to/aims.x ASE_WORKFLOWS_AIMS_SPECIES_DIR=/path/to/species_defaults/light python -m pytest
 ASE_WORKFLOWS_LAMMPS_EXECUTABLE=/path/to/lmp python -m pytest
 ```
 
@@ -61,6 +62,7 @@ The DFTB+ integration tests require a compatible Slater-Koster set containing
 H-H, H-O, O-H, and O-O parameters, such as mio-1-1.
 The ABINIT tests require compatible scalar-relativistic PBE PSP8 files named
 `H.psp8` and `O.psp8` in the supplied directory.
+The FHI-aims tests require species defaults for H and O.
 
 The optional engine tests include charged and open-shell examples and compare
 HF/STO-3G energies across the HF-capable engines for H, H2, and water. Supply
@@ -140,6 +142,11 @@ ase-single-point --geometry water.xyz --output water-abinit \
   --abinit-pseudopotential O /path/to/O.psp8 \
   --charge 0 --multiplicity 1 --nprocs 1
 
+ase-single-point --geometry water.xyz --output water-aims \
+  --engine aims --executable /path/to/aims.x --method PBE --basis numeric \
+  --aims-species-dir /path/to/species_defaults/light \
+  --charge 0 --multiplicity 1 --nprocs 1
+
 ase-single-point --geometry argon.xyz --output argon-lammps \
   --engine lammps --executable /path/to/lmp --method LJ --basis none \
   --lammps-epsilon 0.0103 --lammps-sigma 3.4 --lammps-cutoff 8.5 \
@@ -205,6 +212,22 @@ Initial atomic charges and magnetic moments are ignored. Symmetry is disabled,
 occupations are fixed, `toldfe` is 1e-8 Hartree, and at most 100 SCF steps are
 used; other numerical settings use ABINIT defaults. Use ABINIT directly for
 spin-polarized calculations, other settings, or other pseudopotential formats.
+
+FHI-aims requires a separately installed executable and a `species_defaults`
+directory containing `01_H_default`, `08_O_default`, and the corresponding
+files for all other elements used. The supplied files set the numerical
+atom-centered basis and integration grids. Choose and converge these settings
+for the system; the example `light` directory is not universally sufficient.
+The workflow checks species names and nuclear charges, but does not validate
+the basis or numerical settings. Supply trusted standard species files.
+
+This workflow supports PBE, atomic ZORA scalar relativity, integer occupations,
+and isolated neutral singlets only; use `--basis numeric` and `nprocs=1`.
+It ignores initial atomic charges, magnetic moments, velocities, and cell.
+The SCF limit is 100 iterations; other numerical settings use FHI-aims and
+the species-file defaults. It reports the uncorrected total energy in eV.
+Use FHI-aims directly for charged or spin-polarized systems, other methods,
+or additional numerical settings.
 
 LAMMPS supports a classical, nonperiodic Lennard-Jones `lj/cut` single-point
 energy for neutral, single-element atomic clusters. Set the method to `LJ`,
@@ -356,6 +379,9 @@ scratch locations.
 ABINIT writes `abinit.abi`, `abinit.abo`, `abinit.log`, and copies the
 pseudopotentials to `pseudo/`; metadata records its version. Handle copied
 pseudopotentials according to their respective licenses.
+FHI-aims writes `geometry.in`, `control.in`, and `aims.out`; metadata records
+its version. `control.in` includes the supplied species definitions, so
+handle it according to their license.
 LAMMPS writes `lammps.in`, `lammps.data`, and `lammps.log`; metadata records
 its version.
 VASP writes its inputs, `OUTCAR`, `vasprun.xml`, `vasp.out`, and a worker log;
@@ -364,9 +390,9 @@ pseudopotential paths. Its output includes a `POTCAR` assembled from your
 licensed files; handle and share it according to your VASP license.
 The engine may create additional files. Metadata is written last; failure can
 leave a partial directory without metadata. Gaussian and ORCA must report
-normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, ABINIT, and LAMMPS; NWChem must report its timing
+normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, ABINIT, FHI-aims, and LAMMPS; NWChem must report its timing
 marker, and the Psi4, PySCF, and GPAW Python calls must return successfully. PySCF,
-CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, and ABINIT must also converge their SCF calculations. All engines must return a
+CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, ABINIT, and FHI-aims must also converge their SCF calculations. All engines must return a
 finite energy, but these checks do not establish scientific validity. Check
 the original engine output and convergence.
 
@@ -406,6 +432,9 @@ labels) to `SinglePointConfig`.
 For ABINIT, set `engine="abinit"` and pass `abinit_vacuum` (Angstrom),
 `abinit_cutoff` (Hartree), and `abinit_pseudopotentials` (a dictionary
 mapping element symbols to PSP8 file paths) to `SinglePointConfig`.
+
+For FHI-aims, set `engine="aims"`, `basis="numeric"`, and pass
+`aims_species_dir` to `SinglePointConfig`.
 
 For LAMMPS, set `engine="lammps"`, `method="LJ"`, and `basis="none"`, and
 pass `lammps_epsilon` (eV), `lammps_sigma`, and `lammps_cutoff` (Angstrom)
