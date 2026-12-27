@@ -481,6 +481,110 @@ def fake_lammps(tmp_path):
 
 
 @pytest.fixture
+def fake_turbomole(tmp_path):
+    directory = tmp_path / "turbomole bin"
+    directory.mkdir()
+    script = """\
+import json
+import os
+from pathlib import Path
+import sys
+
+program = Path(sys.argv[0]).name
+mode = os.environ.get("FAKE_TURBOMOLE_MODE", "")
+if program == "define":
+    Path("received.in").write_text(sys.stdin.read())
+    Path("environment.json").write_text(json.dumps({
+        key: os.environ.get(key) for key in ("PARA_ARCH", "PARNODES", "OMP_NUM_THREADS")
+    }))
+else:
+    if mode == "unconverged":
+        Path("dscf_problem").touch()
+    if mode != "missing-energy":
+        value = "nan" if mode == "nan" else "-1.100000000D+00"
+        end = "" if mode == "malformed-energy" else "$end\\n"
+        Path("energy").write_text("$energy\\n 1 -1.0 0 0\\n 2 " + value + " 0 0\\n" + end)
+if mode != "missing-termination" and not (program == "dscf" and mode == "dscf-termination"):
+    print(program + " ended normally", file=sys.stderr)
+if mode == "failure" or (program == "dscf" and mode == "dscf-failure"):
+    sys.exit(2)
+"""
+    for name in ("define", "dscf"):
+        path = directory / name
+        path.write_text(f"#!{sys.executable}\n" + script)
+        path.chmod(0o755)
+    return str(directory / "define")
+
+
+@pytest.mark.parametrize("method,charge,multiplicity", [
+    ("HF", 0, 1), ("PBE", 1, 2), ("B3LYP", 0, 1),
+])
+def test_turbomole_single_point(tmp_path, molecule, fake_turbomole, monkeypatch,
+                                method, charge, multiplicity):
+    monkeypatch.setenv("PARA_ARCH", "MPI")
+    monkeypatch.setenv("PARNODES", "8")
+    result = run_single_point(
+        molecule, tmp_path / "run with spaces",
+        config("turbomole", fake_turbomole, method=method, basis="def2-SVP",
+               charge=charge, multiplicity=multiplicity, nprocs=1),
+    )
+    define_input = (result.output_dir / "received.in").read_text()
+    assert define_input == (result.output_dir / "define.in").read_text()
+    assert "bb all def2-SVP\n" in define_input
+    assert f"\n{charge}\n" in define_input
+    assert ("dft\non\n" in define_input) == (method != "HF")
+    if method != "HF":
+        assert f"func {'pbe' if method == 'PBE' else 'b3-lyp'}\n" in define_input
+    assert json.loads((result.output_dir / "environment.json").read_text()) == {
+        "PARA_ARCH": None, "PARNODES": None, "OMP_NUM_THREADS": "1",
+    }
+    assert result.energy_ev == pytest.approx(-1.1 * Hartree)
+    assert json.loads(result.metadata.read_text())["settings"]["engine"] == "turbomole"
+    assert molecule.calc is None
+
+
+@pytest.mark.parametrize("mode,message", [
+    ("failure", "define failed"), ("missing-termination", "define failed"),
+    ("dscf-failure", "dscf failed"), ("dscf-termination", "dscf failed"),
+    ("unconverged", "SCF failed"), ("missing-energy", "Cannot read"),
+    ("malformed-energy", "Cannot read"), ("nan", "finite energy"),
+])
+def test_turbomole_failures(tmp_path, molecule, fake_turbomole, monkeypatch, mode, message):
+    monkeypatch.setenv("FAKE_TURBOMOLE_MODE", mode)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match=message):
+        run_single_point(molecule, output, config("turbomole", fake_turbomole, nprocs=1))
+    assert not (output / "metadata.json").exists()
+
+
+@pytest.mark.parametrize("overrides", [
+    {"nprocs": 2}, {"nprocs": 1, "method": "MP2"},
+    {"nprocs": 1, "multiplicity": 3},
+])
+def test_turbomole_invalid_settings(tmp_path, molecule, fake_turbomole, overrides):
+    with pytest.raises(ValueError):
+        run_single_point(molecule, tmp_path / "run", config("turbomole", fake_turbomole, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+def test_turbomole_cli(tmp_path, molecule, fake_turbomole, capsys):
+    xyz = tmp_path / "h2.xyz"
+    write(xyz, molecule)
+    assert main(["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+                 "--engine", "turbomole", "--executable", fake_turbomole,
+                 "--method", "HF", "--basis", "STO-3G",
+                 "--charge", "0", "--multiplicity", "1"]) == 0
+    assert "Energy:" in capsys.readouterr().out
+
+
+def test_turbomole_missing_dscf(tmp_path, molecule, fake_turbomole):
+    Path(fake_turbomole).with_name("dscf").unlink()
+    with pytest.raises(FileNotFoundError, match="dscf executable"):
+        run_single_point(molecule, tmp_path / "run", config("turbomole", fake_turbomole, nprocs=1))
+    assert not (tmp_path / "run").exists()
+
+
+@pytest.fixture
 def fake_espresso(tmp_path):
     path = tmp_path / "fake pw.x"
     path.write_text(f"#!{sys.executable}\n" + FAKE_ESPRESSO)
@@ -1923,6 +2027,7 @@ def test_nwchem_cli(tmp_path, capsys):
     ("psi4", "ASE_WORKFLOWS_PSI4_PYTHON"),
     ("pyscf", "ASE_WORKFLOWS_PYSCF_PYTHON"),
     ("qchem", "ASE_WORKFLOWS_QCHEM_EXECUTABLE"),
+    ("turbomole", "ASE_WORKFLOWS_TURBOMOLE_DEFINE"),
 ])
 @pytest.mark.parametrize("symbols,positions,charge,multiplicity,energy_hartree", [
     ("H2", [[0, 0, 0], [0, 0, 0.74]], 0, 1, -1.1167593),
