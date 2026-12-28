@@ -69,6 +69,9 @@ class SinglePointConfig:
     castep_vacuum: float | None = None
     castep_cutoff: float | None = None
     cfour_genbas: str | None = None
+    siesta_vacuum: float | None = None
+    siesta_mesh_cutoff: float | None = None
+    siesta_pseudopotentials: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -106,9 +109,42 @@ def _validate_positive_setting(config: SinglePointConfig, name: str) -> None:
         raise ValueError(f"{name} must be a positive finite number.")
 
 
+def _siesta_valence_electrons(atoms: Atoms, pseudos: dict[str, str]) -> int:
+    symbols = atoms.get_chemical_symbols()
+    if set(pseudos) != set(symbols):
+        raise ValueError("SIESTA requires exactly one PSML pseudopotential per element.")
+    valences = {}
+    for symbol in set(symbols):
+        path = pseudos[symbol]
+        if not isinstance(path, str) or not path.lower().endswith(".psml"):
+            raise ValueError(f"SIESTA requires a PSML pseudopotential for {symbol}.")
+        try:
+            root = ElementTree.parse(path).getroot()
+            if root.tag.split("}")[-1] != "psml":
+                raise ValueError("Expected a PSML document.")
+            headers = root.findall(".//{*}pseudo-atom-spec")
+            if len(headers) != 1:
+                raise ValueError("Expected one pseudo-atom-spec element.")
+            header = headers[0]
+            atomic_number = int(header.attrib["atomic-number"])
+            valence = float(header.attrib["z-pseudo"])
+            label = header.attrib["atomic-label"]
+        except (OSError, ElementTree.ParseError, KeyError, ValueError) as exc:
+            raise ValueError(f"Invalid SIESTA PSML pseudopotential for {symbol}: {path}") from exc
+        if (label.lower() != symbol.lower() or atomic_number != int(atoms.numbers[symbols.index(symbol)])
+                or not math.isfinite(valence) or valence <= 0 or not valence.is_integer()
+                or valence > atomic_number):
+            raise ValueError(f"Invalid SIESTA PSML element or valence for {symbol}: {path}")
+        valences[symbol] = int(valence)
+    electrons = sum(valences[symbol] for symbol in symbols)
+    if electrons % 2:
+        raise ValueError("SIESTA requires an even valence electron count for a singlet.")
+    return electrons
+
+
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour"):
-        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, mopac, openmolcas, dalton, or cfour.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta"):
+        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, mopac, openmolcas, dalton, cfour, or siesta.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -118,6 +154,19 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             raise ValueError(f"{name} must be an integer.")
     if config.multiplicity < 1 or config.nprocs < 1:
         raise ValueError("Multiplicity and nprocs must be positive.")
+    siesta_options = (config.siesta_vacuum, config.siesta_mesh_cutoff, config.siesta_pseudopotentials)
+    if config.engine == "siesta":
+        if config.method.upper() != "PBE" or config.basis.upper() not in ("SZ", "DZ", "DZP"):
+            raise ValueError("SIESTA requires PBE and an SZ, DZ, or DZP basis.")
+        if config.nprocs != 1 or config.charge != 0 or config.multiplicity != 1:
+            raise ValueError("SIESTA currently supports only neutral singlets with nprocs=1.")
+        for name in ("siesta_vacuum", "siesta_mesh_cutoff"):
+            _validate_positive_setting(config, name)
+        if not isinstance(config.siesta_pseudopotentials, dict):
+            raise ValueError("SIESTA requires a mapping of elements to PSML pseudopotentials.")
+        _siesta_valence_electrons(atoms, config.siesta_pseudopotentials)
+    elif any(value is not None for value in siesta_options):
+        raise ValueError("SIESTA-specific options can only be used with the SIESTA engine.")
     if config.engine == "cfour":
         if config.method.upper() not in ("HF", "MP2", "CCSD", "CCSD(T)"):
             raise ValueError("CFOUR method must be HF, MP2, CCSD, or CCSD(T).")
@@ -382,8 +431,9 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
                 shifted - padding, relative, rtol=1e-12, atol=0)
                 or len(np.unique(shifted, axis=0)) != len(atoms)):
             raise ValueError("LAMMPS cell padding would lose coordinate precision.")
-    if config.engine in ("abinit", "castep"):
-        vacuum = config.abinit_vacuum if config.engine == "abinit" else config.castep_vacuum
+    if config.engine in ("abinit", "castep", "siesta"):
+        vacuum = {"abinit": config.abinit_vacuum, "castep": config.castep_vacuum,
+                  "siesta": config.siesta_vacuum}[config.engine]
         assert vacuum is not None
         with np.errstate(over="ignore", invalid="ignore"):
             relative = atoms.positions - np.min(atoms.positions, axis=0)
@@ -460,7 +510,83 @@ def _settings(config: SinglePointConfig) -> dict:
             del settings[name]
     if config.engine != "cfour":
         del settings["cfour_genbas"]
+    if config.engine != "siesta":
+        for name in ("siesta_vacuum", "siesta_mesh_cutoff", "siesta_pseudopotentials"):
+            del settings[name]
     return settings
+
+
+def _run_siesta(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
+    assert config.siesta_vacuum is not None
+    assert config.siesta_mesh_cutoff is not None
+    assert config.siesta_pseudopotentials is not None
+    write(output / "geometry.xyz", atoms, format="xyz", fmt="% .17g")
+    symbols = atoms.get_chemical_symbols()
+    species = list(dict.fromkeys(symbols))
+    copies = {}
+    for symbol in species:
+        path = output / f"{symbol}.psml"
+        shutil.copyfile(config.siesta_pseudopotentials[symbol], path)
+        copies[symbol] = str(path)
+    electrons = _siesta_valence_electrons(atoms, copies)
+    lengths = np.ptp(atoms.positions, axis=0) + 2 * config.siesta_vacuum
+    positions = atoms.positions - np.min(atoms.positions, axis=0) + config.siesta_vacuum
+    species_lines = "\n".join(
+        f"{i + 1} {int(atoms.numbers[symbols.index(symbol)])} {symbol}"
+        for i, symbol in enumerate(species)
+    )
+    coordinates = "\n".join(
+        " ".join(f"{value:.17e}" for value in position) + f" {species.index(symbol) + 1}"
+        for symbol, position in zip(symbols, positions)
+    )
+    (output / "siesta.fdf").write_text(
+        f"SystemName ASE-single-point\nSystemLabel calculation\nNumberOfAtoms {len(atoms)}\n"
+        f"NumberOfSpecies {len(species)}\n%block ChemicalSpeciesLabel\n{species_lines}\n"
+        "%endblock ChemicalSpeciesLabel\nLatticeConstant 1.0 Ang\n%block LatticeVectors\n"
+        f"{lengths[0]:.17e} 0.0 0.0\n0.0 {lengths[1]:.17e} 0.0\n0.0 0.0 {lengths[2]:.17e}\n"
+        "%endblock LatticeVectors\nAtomicCoordinatesFormat Ang\n"
+        f"%block AtomicCoordinatesAndAtomicSpecies\n{coordinates}\n%endblock AtomicCoordinatesAndAtomicSpecies\n"
+        f"XC.functional GGA\nXC.authors PBE\nPAO.BasisSize {config.basis.upper()}\n"
+        f"MeshCutoff {config.siesta_mesh_cutoff:.17g} Ry\n"
+        "MaxSCFIterations 100\nSCF.MustConverge true\nElectronicTemperature 1 K\n"
+        "Spin non-polarized\nNetCharge 0.0\nMD.NumCGsteps 0\n"
+    )
+    log_path = output / "siesta.log"
+    env = os.environ.copy()
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        env[name] = "1"
+    with log_path.open("w") as log:
+        try:
+            subprocess.run([str(executable), "siesta.fdf"], cwd=output, env=env,
+                           stdout=log, stderr=subprocess.STDOUT, check=True)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"SIESTA failed; inspect {log_path}") from exc
+    text = log_path.read_text(errors="replace")
+    converged = list(re.finditer(r"(?m)^[ \t]*SCF cycle converged after[ \t]+\d+[ \t]+iterations[ \t]*$", text))
+    blocks = list(re.finditer(r"(?m)^siesta:[ \t]*Final energy \(eV\):[ \t]*$", text))
+    totals = list(re.finditer(r"(?m)^siesta:[ \t]*Total[ \t]*=[ \t]*(\S+)[ \t]*$", text))
+    end = list(re.finditer(r"(?m)^>> End of run:", text))
+    if len(converged) != 1:
+        raise RuntimeError(f"SIESTA did not report SCF convergence; inspect {log_path}")
+    if (len(blocks) != 1 or len(totals) != 1 or len(end) != 1
+            or not converged[0].end() < blocks[0].start() < totals[0].start() < end[0].start()
+            or not re.search(r"(?m)^Job completed[ \t]*$", text[end[0].end():])):
+        raise RuntimeError(f"SIESTA did not report one final energy and normal termination; inspect {log_path}")
+    counts = re.findall(r"(?m)^Total number of electrons:[ \t]*(\S+)[ \t]*$", text)
+    try:
+        energy = float(totals[0].group(1).replace("D", "E").replace("d", "e"))
+        count = float(counts[0]) if len(counts) == 1 else float("nan")
+    except ValueError as exc:
+        raise RuntimeError(f"SIESTA reported invalid energy or electron count; inspect {log_path}") from exc
+    if not math.isfinite(energy):
+        raise RuntimeError(f"SIESTA did not return a finite energy; inspect {log_path}")
+    if (not math.isfinite(count) or count != electrons
+            or not re.search(r"(?m)^redata:[ \t]*Spin configuration[ \t]*=[ \t]*none[ \t]*$", text)):
+        raise RuntimeError(f"SIESTA reported unexpected electron count or spin; inspect {log_path}")
+    versions = re.findall(r"(?m)^Version[ \t]*:[ \t]*(\S+)[ \t]*$", text)
+    if len(versions) != 1:
+        raise RuntimeError(f"SIESTA did not report one version; inspect {log_path}")
+    return energy, versions[0]
 
 
 def _parse_cfour_output(text: str, method: str, log_path: Path) -> tuple[float, str]:
@@ -1481,8 +1607,12 @@ def run_single_point(
     openmolcas_version = None
     dalton_version = None
     cfour_version = None
+    siesta_version = None
     vasp_result = None
-    if config.engine == "cfour":
+    if config.engine == "siesta":
+        energy, siesta_version = _run_siesta(work, output, config, executable)
+        log = output / "siesta.log"
+    elif config.engine == "cfour":
         energy, cfour_version = _run_cfour(work, output, config, executable)
         log = output / "cfour.log"
     elif config.engine == "dalton":
@@ -1589,7 +1719,7 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour"):
+    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta"):
         write(output / "geometry.xyz", atoms, format="xyz")
     metadata = output / "metadata.json"
     metadata_data = {
@@ -1629,6 +1759,8 @@ def run_single_point(
         metadata_data["dalton_version"] = dalton_version
     if cfour_version is not None:
         metadata_data["cfour_version"] = cfour_version
+    if siesta_version is not None:
+        metadata_data["siesta_version"] = siesta_version
     if vasp_result is not None:
         metadata_data["vasp_version"] = vasp_result["vasp_version"]
         metadata_data["vasp_pseudopotentials"] = vasp_result["pseudopotentials"]

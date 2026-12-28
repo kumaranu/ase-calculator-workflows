@@ -3,7 +3,7 @@
 A standalone Python API and CLI for **single-point energies** using ASE
 geometries. The electronic-structure engines are Gaussian, ORCA, NWChem, Psi4,
 PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
-Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, and CFOUR. LAMMPS
+Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, and SIESTA. LAMMPS
 supports a classical Lennard-Jones model for single-element atomic clusters.
 This is separate from the docking website and can be integrated later. Other
 calculators and workflows are not yet implemented.
@@ -58,6 +58,7 @@ ASE_WORKFLOWS_MOPAC_EXECUTABLE=/path/to/mopac python -m pytest
 ASE_WORKFLOWS_OPENMOLCAS_EXECUTABLE=/path/to/pymolcas python -m pytest
 ASE_WORKFLOWS_DALTON_EXECUTABLE=/path/to/dalton python -m pytest
 ASE_WORKFLOWS_CFOUR_EXECUTABLE=/path/to/xcfour ASE_WORKFLOWS_CFOUR_GENBAS=/path/to/GENBAS python -m pytest
+ASE_WORKFLOWS_SIESTA_EXECUTABLE=/path/to/siesta ASE_WORKFLOWS_SIESTA_PSEUDOS=/path/to/psml-files python -m pytest
 ASE_WORKFLOWS_LAMMPS_EXECUTABLE=/path/to/lmp python -m pytest
 ```
 
@@ -68,6 +69,8 @@ H-H, H-O, O-H, and O-O parameters, such as mio-1-1.
 The ABINIT tests require compatible scalar-relativistic PBE PSP8 files named
 `H.psp8` and `O.psp8` in the supplied directory.
 The FHI-aims tests require species defaults for H and O.
+The SIESTA tests require suitable PBE `H.psml` and `O.psml` files in the
+supplied directory.
 
 The optional engine tests include charged and open-shell examples and compare
 HF/STO-3G energies across the HF-capable engines for H, H2, and water. Supply
@@ -172,6 +175,13 @@ ase-single-point --geometry water.xyz --output water-dalton \
 ase-single-point --geometry water.xyz --output water-cfour \
   --engine cfour --executable /path/to/xcfour --method CCSD --basis PVDZ \
   --cfour-genbas /path/to/GENBAS --charge 0 --multiplicity 1 --nprocs 1
+
+ase-single-point --geometry water.xyz --output water-siesta \
+  --engine siesta --executable /path/to/siesta --method PBE --basis DZP \
+  --siesta-vacuum 6 --siesta-mesh-cutoff 100 \
+  --siesta-pseudopotential H /path/to/H.psml \
+  --siesta-pseudopotential O /path/to/O.psml \
+  --charge 0 --multiplicity 1 --nprocs 1
 
 ase-single-point --geometry argon.xyz --output argon-lammps \
   --engine lammps --executable /path/to/lmp --method LJ --basis none \
@@ -336,6 +346,22 @@ convergence, basis suitability, and license requirements independently.
 Other methods, spin states, frozen-core calculations, and parallel runs are
 not implemented.
 
+SIESTA requires a separately installed executable and one user-supplied PSML
+pseudopotential per element. The workflow supports PBE, `SZ`, `DZ`, or `DZP`
+atomic-orbital bases, neutral non-spin-polarized singlets, and `nprocs=1`.
+It checks each PSML element and integral valence, but not pseudopotential
+quality or compatibility: select suitable PBE pseudopotentials and check their
+licenses and applicability. SIESTA 5.4.2 has been tested. The input geometry
+must be nonperiodic, but SIESTA itself uses a periodic supercell, so results
+include periodic-image interactions. Supply positive vacuum padding in
+Angstrom per side and a positive real-space mesh cutoff in Ry; converge both
+and check basis quality for the system. The example values are illustrative,
+not universal. The workflow uses Gamma-point sampling, a 1 K electronic
+temperature, and at most 100 SCF iterations, with other numerical settings at
+SIESTA defaults. Initial atomic charges, magnetic moments, velocities, and
+cell are ignored. The reported quantity is SIESTA's final total energy in eV,
+as printed in the log. Inspect convergence and output independently.
+
 LAMMPS supports a classical, nonperiodic Lennard-Jones `lj/cut` single-point
 energy for neutral, single-element atomic clusters. Set the method to `LJ`,
 the basis to `none`, the charge to 0, and the multiplicity to 1 (a required
@@ -499,6 +525,9 @@ Dalton writes `calculation.dal`, `calculation.mol`, `calculation.out`, and
 `dalton-launcher.log`; metadata records its version.
 CFOUR writes `ZMAT`, a copy of `GENBAS`, and `cfour.log`, among other files;
 metadata records its version. Handle the basis library according to its license.
+SIESTA writes `siesta.fdf`, `siesta.log`, and copies the PSML files as
+`ELEMENT.psml`; metadata records its version. Handle the copies according to
+their licenses.
 LAMMPS writes `lammps.in`, `lammps.data`, and `lammps.log`; metadata records
 its version.
 VASP writes its inputs, `OUTCAR`, `vasprun.xml`, `vasp.out`, and a worker log;
@@ -507,9 +536,9 @@ pseudopotential paths. Its output includes a `POTCAR` assembled from your
 licensed files; handle and share it according to your VASP license.
 The engine may create additional files. Metadata is written last; failure can
 leave a partial directory without metadata. Gaussian and ORCA must report
-normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, and LAMMPS; NWChem must report its timing
+normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and LAMMPS; NWChem must report its timing
 marker, and the Psi4, PySCF, and GPAW Python calls must return successfully. PySCF,
-CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, ABINIT, FHI-aims, MOPAC, OpenMolcas, Dalton, and CFOUR must also converge their SCF calculations. All engines must return a
+CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, ABINIT, FHI-aims, MOPAC, OpenMolcas, Dalton, CFOUR, and SIESTA must also converge their SCF calculations. All engines must return a
 finite energy, but these checks do not establish scientific validity. Check
 the original engine output and convergence.
 
@@ -567,6 +596,10 @@ of the supported methods and bases above.
 
 For CFOUR, set `engine="cfour"`, supply `xcfour`, and pass the path to the
 basis library as `cfour_genbas` to `SinglePointConfig`.
+
+For SIESTA, set `engine="siesta"` and supply `siesta_vacuum` (Angstrom),
+`siesta_mesh_cutoff` (Ry), and `siesta_pseudopotentials` (a dictionary
+mapping element symbols to PSML file paths).
 
 For LAMMPS, set `engine="lammps"`, `method="LJ"`, and `basis="none"`, and
 pass `lammps_epsilon` (eV), `lammps_sigma`, and `lammps_cutoff` (Angstrom)

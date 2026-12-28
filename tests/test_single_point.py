@@ -910,6 +910,194 @@ def test_installed_cfour(tmp_path, method, expected):
 
 
 @pytest.fixture
+def siesta_pseudos(tmp_path):
+    paths = {}
+    for symbol, number, valence in (("H", 1, 1), ("O", 8, 6)):
+        path = tmp_path / f"source {symbol}.psml"
+        path.write_text(
+            '<psml xmlns="http://esl.cecam.org/PSML/ns/1.1">'
+            f'<pseudo-atom-spec atomic-label="{symbol}" atomic-number="{number}" z-pseudo="{valence}"/>'
+            '</psml>'
+        )
+        paths[symbol] = str(path)
+    return paths
+
+
+@pytest.fixture
+def fake_siesta(tmp_path):
+    path = tmp_path / "fake siesta"
+    script = """\
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+mode = os.environ.get("FAKE_SIESTA_MODE", "")
+fdf = Path("siesta.fdf").read_text()
+species = re.search(r"%block ChemicalSpeciesLabel\\n(.*?)\\n%endblock", fdf, re.S).group(1).splitlines()
+coordinates = re.search(r"%block AtomicCoordinatesAndAtomicSpecies\\n(.*?)\\n%endblock", fdf, re.S).group(1).splitlines()
+valences = {line.split()[0]: {"H": 1, "O": 6}[line.split()[2]] for line in species}
+count = sum(valences[line.split()[-1]] for line in coordinates)
+Path("arguments.json").write_text(json.dumps({
+    "args": sys.argv[1:],
+    "threads": [os.environ.get(name) for name in
+                ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
+    "pseudos": [Path(line.split()[2] + ".psml").exists() for line in species],
+}))
+if mode == "failure":
+    sys.exit(7)
+if mode != "missing-version":
+    print("Version         : 5.4.2")
+print("redata: Spin configuration = " + ("polarized" if mode == "spin" else "none"))
+print("Total number of electrons: " + ("NaN" if mode == "bad-count" else str(count + (mode == "count"))))
+if mode != "unconverged":
+    print("SCF cycle converged after 6 iterations")
+if mode != "missing-energy":
+    print("siesta: Final energy (eV):")
+    energy = "NaN" if mode == "nan" else "invalid" if mode == "invalid" else "-31.424448"
+    print("siesta:         Total = " + energy)
+    if mode == "duplicate-energy":
+        print("siesta:         Total = " + energy)
+if mode != "missing-termination":
+    print(">> End of run: today")
+    print("Job completed")
+"""
+    path.write_text(f"#!{sys.executable}\n" + script)
+    path.chmod(0o755)
+    return str(path)
+
+
+def siesta_config(program, pseudos, **overrides):
+    values = dict(method="PBE", basis="DZP", nprocs=1, siesta_vacuum=6.0,
+                  siesta_mesh_cutoff=100.0, siesta_pseudopotentials=pseudos)
+    values.update(overrides)
+    return config("siesta", program, **values)
+
+
+@pytest.mark.parametrize("basis", ["SZ", "DZ", "DZP"])
+def test_siesta_single_point(tmp_path, water, fake_siesta, siesta_pseudos, basis):
+    water.positions += [2.0, -3.0, 4.0]
+    water.set_initial_charges([0.3, -0.1, -0.2])
+    water.set_initial_magnetic_moments([2, 1, 1])
+    original = water.copy()
+    result = run_single_point(water, tmp_path / "run with spaces", siesta_config(fake_siesta, siesta_pseudos, basis=basis))
+    fdf = (result.output_dir / "siesta.fdf").read_text()
+    assert f"PAO.BasisSize {basis}" in fdf
+    assert "XC.authors PBE" in fdf and "MeshCutoff 100 Ry" in fdf
+    lines = fdf.split("%block AtomicCoordinatesAndAtomicSpecies\n")[1].split("%endblock")[0].splitlines()
+    assert all("." in token for line in lines for token in line.split()[:3])
+    assert [line.split()[-1] for line in lines] == ["1", "2", "2"]
+    positions = [[float(token) for token in line.split()[:3]] for line in lines]
+    assert positions == pytest.approx(original.positions - original.positions.min(axis=0) + 6.0)
+    assert json.loads((result.output_dir / "arguments.json").read_text()) == {
+        "args": ["siesta.fdf"], "threads": ["1"] * 3, "pseudos": [True, True],
+    }
+    assert result.energy_ev == pytest.approx(-31.424448)
+    metadata = json.loads(result.metadata.read_text())
+    assert metadata["siesta_version"] == "5.4.2"
+    assert metadata["settings"]["siesta_pseudopotentials"] == siesta_pseudos
+    assert read(result.output_dir / "geometry.xyz").positions == pytest.approx(original.positions)
+    assert water.positions == pytest.approx(original.positions)
+    assert water.get_initial_charges() == pytest.approx(original.get_initial_charges())
+    assert water.get_initial_magnetic_moments() == pytest.approx(original.get_initial_magnetic_moments())
+    assert water.calc is None
+
+
+@pytest.mark.parametrize("mode,message", [
+    ("failure", "failed"), ("unconverged", "SCF convergence"),
+    ("missing-energy", "normal termination"), ("duplicate-energy", "normal termination"),
+    ("missing-termination", "normal termination"), ("invalid", "invalid energy"),
+    ("nan", "finite energy"), ("count", "electron count"), ("bad-count", "electron count"),
+    ("spin", "electron count or spin"), ("missing-version", "version"),
+])
+def test_siesta_failures(tmp_path, molecule, fake_siesta, siesta_pseudos, monkeypatch, mode, message):
+    monkeypatch.setenv("FAKE_SIESTA_MODE", mode)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match=message):
+        run_single_point(molecule, output, siesta_config(fake_siesta, {"H": siesta_pseudos["H"]}))
+    assert not (output / "metadata.json").exists()
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "HF"}, {"basis": "plane-wave"}, {"nprocs": 2}, {"charge": 2},
+    {"multiplicity": 2}, {"siesta_vacuum": None}, {"siesta_vacuum": 0},
+    {"siesta_vacuum": float("inf")}, {"siesta_mesh_cutoff": -1},
+    {"siesta_pseudopotentials": None}, {"siesta_pseudopotentials": {}},
+])
+def test_siesta_invalid_settings(tmp_path, molecule, fake_siesta, siesta_pseudos, overrides):
+    with pytest.raises(ValueError):
+        run_single_point(molecule, tmp_path / "run",
+                         siesta_config(fake_siesta, {"H": siesta_pseudos["H"]}, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+@pytest.mark.parametrize("content", [
+    "not xml", '<bad><pseudo-atom-spec atomic-label="H" atomic-number="1" z-pseudo="1"/></bad>',
+    '<psml><pseudo-atom-spec atomic-label="O" atomic-number="8" z-pseudo="1"/></psml>',
+    '<psml><pseudo-atom-spec atomic-label="H" atomic-number="1" z-pseudo="0.5"/></psml>',
+    '<psml><pseudo-atom-spec atomic-label="H" atomic-number="1" z-pseudo="NaN"/></psml>',
+])
+def test_siesta_invalid_pseudopotential(tmp_path, molecule, fake_siesta, content):
+    pseudo = tmp_path / "H.psml"
+    pseudo.write_text(content)
+    with pytest.raises(ValueError, match="PSML"):
+        run_single_point(molecule, tmp_path / "run", siesta_config(fake_siesta, {"H": str(pseudo)}))
+    assert not (tmp_path / "run").exists()
+
+
+def test_siesta_invalid_geometry_and_other_engine_options(tmp_path, molecule, fake_siesta, siesta_pseudos):
+    pseudos = {"H": siesta_pseudos["H"]}
+    molecule.pbc = True
+    with pytest.raises(ValueError, match="non-periodic"):
+        run_single_point(molecule, tmp_path / "run", siesta_config(fake_siesta, pseudos))
+    molecule.pbc = False
+    with pytest.raises(ValueError, match="precision"):
+        run_single_point(molecule, tmp_path / "run", siesta_config(fake_siesta, pseudos, siesta_vacuum=1e30))
+    with pytest.raises(ValueError, match="SIESTA-specific"):
+        run_single_point(molecule, tmp_path / "run", config("openmolcas", fake_siesta, siesta_vacuum=6))
+    assert not (tmp_path / "run").exists()
+
+
+def test_siesta_odd_valence_count(tmp_path, fake_siesta):
+    pseudo = tmp_path / "He.psml"
+    pseudo.write_text('<psml><pseudo-atom-spec atomic-label="He" atomic-number="2" z-pseudo="1"/></psml>')
+    with pytest.raises(ValueError, match="even valence"):
+        run_single_point(Atoms("He"), tmp_path / "run", siesta_config(fake_siesta, {"He": str(pseudo)}))
+    assert not (tmp_path / "run").exists()
+
+
+def test_siesta_cli(tmp_path, molecule, fake_siesta, siesta_pseudos, capsys):
+    xyz = tmp_path / "h2.xyz"
+    write(xyz, molecule)
+    args = ["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+            "--engine", "siesta", "--executable", fake_siesta, "--method", "PBE",
+            "--basis", "DZP", "--charge", "0", "--multiplicity", "1",
+            "--siesta-vacuum", "6", "--siesta-mesh-cutoff", "100",
+            "--siesta-pseudopotential", "H", siesta_pseudos["H"]]
+    assert main(args + ["--siesta-pseudopotential", "H", siesta_pseudos["H"]]) == 1
+    assert "only once" in capsys.readouterr().err
+    assert main(args) == 0
+    assert "Energy:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("formula,basis", [("H2", "SZ"), ("H2", "DZ"), ("H2", "DZP"), ("OH2", "DZP")])
+def test_installed_siesta(tmp_path, formula, basis):
+    program = os.environ.get("ASE_WORKFLOWS_SIESTA_EXECUTABLE")
+    directory = os.environ.get("ASE_WORKFLOWS_SIESTA_PSEUDOS")
+    if not program or not directory:
+        pytest.skip("Set ASE_WORKFLOWS_SIESTA_EXECUTABLE and ASE_WORKFLOWS_SIESTA_PSEUDOS")
+    if formula == "H2":
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
+    else:
+        atoms = Atoms("OH2", positions=[[0, 0, 0], [0, 0.76, 0.59], [0, -0.76, 0.59]])
+    pseudos = {symbol: str(Path(directory) / f"{symbol}.psml") for symbol in set(atoms.get_chemical_symbols())}
+    result = run_single_point(atoms, tmp_path / "run with spaces", siesta_config(program, pseudos, basis=basis))
+    assert math.isfinite(result.energy_ev)
+    assert json.loads(result.metadata.read_text())["siesta_version"]
+
+
+@pytest.fixture
 def fake_dalton(tmp_path):
     path = tmp_path / "dalton"
     script = """\
