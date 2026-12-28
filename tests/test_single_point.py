@@ -1,4 +1,5 @@
 import json
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -2757,6 +2758,170 @@ def fake_pyscf(tmp_path, monkeypatch):
 def fake_gpaw(tmp_path, monkeypatch):
     (tmp_path / "gpaw.py").write_text(FAKE_GPAW)
     monkeypatch.setenv("PYTHONPATH", str(tmp_path), prepend=os.pathsep)
+
+
+@pytest.fixture
+def fake_mace(tmp_path, monkeypatch):
+    package = tmp_path / "mace"
+    package.mkdir()
+    (package / "__init__.py").write_text('__version__ = "test-mace"\n')
+    (package / "calculators.py").write_text("""\
+import json
+import os
+from pathlib import Path
+from ase.calculators.calculator import Calculator, all_changes
+
+def mace_off(model, device, default_dtype):
+    class FakeCalculator(Calculator):
+        implemented_properties = ["energy"]
+        def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+            super().calculate(atoms, properties, system_changes)
+            if os.environ.get("FAKE_MACE_FAILURE"):
+                raise RuntimeError("simulated MACE failure")
+            Path("mace-recorded.json").write_text(json.dumps({
+                "model": str(model), "device": device, "dtype": default_dtype,
+                "threads": os.environ["FAKE_TORCH_THREADS"],
+                "environment": [os.environ.get(name) for name in
+                                ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
+                "symbols": atoms.get_chemical_symbols(), "positions": atoms.positions.tolist(),
+            }))
+            if os.environ.get("FAKE_MACE_MUTATE"):
+                model.write_bytes(b"changed")
+            self.results["energy"] = float(os.environ.get("FAKE_MACE_ENERGY", "-5.25"))
+    return FakeCalculator()
+""")
+    (tmp_path / "torch.py").write_text("""\
+import os
+def set_num_threads(count):
+    os.environ["FAKE_TORCH_THREADS"] = str(count)
+""")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path), prepend=os.pathsep)
+
+
+@pytest.fixture
+def mace_checkpoint(tmp_path):
+    path = tmp_path / "checkpoint [small].model"
+    path.write_bytes(b"test model")
+    return str(path)
+
+
+def mace_config(program, checkpoint, **overrides):
+    values = dict(method="MACE-OFF23", basis="none", mace_model_path=checkpoint)
+    values.update(overrides)
+    return config("mace_off", program, **values)
+
+
+@pytest.mark.parametrize("device", [None, "cpu", "cuda"])
+def test_mace_off_worker(tmp_path, water, fake_mace, mace_checkpoint, monkeypatch, device):
+    water.positions += [2.123456789012345, -3, 4]
+    water.set_initial_charges([0.3, -0.1, -0.2])
+    water.set_initial_magnetic_moments([2, 1, 1])
+    original = water.copy()
+    monkeypatch.setenv("OMP_NUM_THREADS", "97")
+    result = run_single_point(water, tmp_path / "run with spaces",
+                              mace_config(sys.executable, mace_checkpoint, mace_device=device))
+    recorded = json.loads((result.output_dir / "mace-recorded.json").read_text())
+    assert recorded["model"] == mace_checkpoint
+    assert recorded["device"] == (device or "cpu")
+    assert recorded["dtype"] == "float64"
+    assert recorded["threads"] == "2" and recorded["environment"] == ["2"] * 3
+    assert os.environ["OMP_NUM_THREADS"] == "97"
+    assert recorded["symbols"] == ["O", "H", "H"]
+    assert recorded["positions"] == pytest.approx(original.positions, rel=0, abs=1e-15)
+    assert result.energy_ev == pytest.approx(-5.25)
+    metadata = json.loads(result.metadata.read_text())
+    assert metadata["mace_off_version"] == "test-mace"
+    assert metadata["mace_model_sha256"] == hashlib.sha256(b"test model").hexdigest()
+    assert water.positions == pytest.approx(original.positions)
+    assert water.get_initial_charges() == pytest.approx(original.get_initial_charges())
+    assert water.get_initial_magnetic_moments() == pytest.approx(original.get_initial_magnetic_moments())
+    assert water.calc is None
+
+
+def test_mace_off_relative_checkpoint(tmp_path, molecule, fake_mace, mace_checkpoint, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    checkpoint = Path(mace_checkpoint).name
+    result = run_single_point(molecule, "run", mace_config(sys.executable, checkpoint))
+    recorded = json.loads((result.output_dir / "mace-recorded.json").read_text())
+    assert recorded["model"] == mace_checkpoint
+
+
+@pytest.mark.parametrize("variable,value,message", [
+    ("FAKE_MACE_FAILURE", "1", "simulated MACE failure"),
+    ("FAKE_MACE_ENERGY", "nan", "finite energy"),
+    ("FAKE_MACE_MUTATE", "1", "checkpoint changed"),
+])
+def test_mace_off_worker_failure(tmp_path, molecule, fake_mace, mace_checkpoint, monkeypatch,
+                                 variable, value, message):
+    monkeypatch.setenv(variable, value)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="MACE-OFF worker failed"):
+        run_single_point(molecule, output, mace_config(sys.executable, mace_checkpoint))
+    assert message in (output / "mace_off-worker.log").read_text()
+    assert not (output / "metadata.json").exists()
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "MACE-MP"}, {"basis": "STO-3G"}, {"charge": 1}, {"multiplicity": 3},
+    {"mace_model_path": None}, {"mace_model_path": "missing.model"}, {"mace_device": "gpu"},
+])
+def test_mace_off_invalid_settings(tmp_path, molecule, mace_checkpoint, overrides):
+    with pytest.raises(ValueError):
+        run_single_point(molecule, tmp_path / "run", mace_config(sys.executable, mace_checkpoint, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+def test_mace_off_invalid_inputs(tmp_path, molecule, mace_checkpoint):
+    output = tmp_path / "run"
+    with pytest.raises(ValueError, match="supports only"):
+        run_single_point(Atoms("NaCl"), output, mace_config(sys.executable, mace_checkpoint))
+    molecule.pbc = True
+    with pytest.raises(ValueError, match="non-periodic"):
+        run_single_point(molecule, output, mace_config(sys.executable, mace_checkpoint))
+    with pytest.raises(ValueError, match="MACE-specific"):
+        run_single_point(Atoms("H2"), output, config("pyscf", sys.executable, mace_model_path=mace_checkpoint))
+    empty = tmp_path / "empty.model"
+    empty.touch()
+    with pytest.raises(ValueError, match="nonempty"):
+        run_single_point(Atoms("H2"), output, mace_config(sys.executable, str(empty)))
+    assert not output.exists()
+
+
+def test_mace_off_cli(tmp_path, molecule, fake_mace, mace_checkpoint, capsys):
+    xyz = tmp_path / "h2.xyz"
+    write(xyz, molecule)
+    assert main(["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+                 "--engine", "mace_off", "--executable", sys.executable,
+                 "--method", "MACE-OFF23", "--basis", "none", "--charge", "0",
+                 "--multiplicity", "1", "--mace-model-path", mace_checkpoint]) == 0
+    assert "Energy:" in capsys.readouterr().out
+
+
+def test_installed_mace_off_matches_direct_calculation(tmp_path, water):
+    python = os.environ.get("ASE_WORKFLOWS_MACE_PYTHON")
+    checkpoint = os.environ.get("ASE_WORKFLOWS_MACE_OFF_MODEL")
+    if not python or not checkpoint:
+        pytest.skip("Set ASE_WORKFLOWS_MACE_PYTHON and ASE_WORKFLOWS_MACE_OFF_MODEL")
+    result = run_single_point(water, tmp_path / "run with spaces",
+                              mace_config(python, checkpoint, nprocs=1))
+    direct = """
+import json
+from pathlib import Path
+from ase import Atoms
+from mace.calculators import mace_off
+import torch
+torch.set_num_threads(1)
+atoms = Atoms("OH2", positions=[[0, 0, 0], [0, 0.76, 0.59], [0, -0.76, 0.59]])
+atoms.calc = mace_off(model=Path(MODEL), device="cpu", default_dtype="float64")
+print(json.dumps({"energy": atoms.get_potential_energy()}))
+""".replace("MODEL", repr(str(Path(checkpoint).resolve())))
+    env = os.environ.copy()
+    env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    process = subprocess.run([python, "-c", direct], cwd=tmp_path, env=env, text=True,
+                             capture_output=True, check=True)
+    reference = json.loads(process.stdout.splitlines()[-1])
+    assert result.energy_ev == pytest.approx(reference["energy"], abs=1e-10)
+    assert json.loads(result.metadata.read_text())["mace_off_version"]
 
 
 def gpaw_config(program, **overrides):
