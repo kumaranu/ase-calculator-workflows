@@ -5,7 +5,7 @@ geometries. The electronic-structure engines are Gaussian, ORCA, NWChem, Psi4,
 PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
 Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and Molpro.
 MACE-OFF23, TorchANI's ANI-2x, and AIMNet2 provide machine-learned molecular potentials;
-MACE-MP, CHGNet, and MatGL/M3GNet provide machine-learned materials potentials. FAIR-Chem
+MACE-MP, CHGNet, MatGL/M3GNet, and MatterSim provide machine-learned materials potentials. FAIR-Chem
 UMA provides machine-learned potentials for molecules and materials. OpenMM,
 AMBER, and experimental GROMACS support evaluate user-parameterized molecular mechanics systems. NequIP and DeePMD-kit
 run user-supplied machine-learned potentials. LAMMPS
@@ -43,7 +43,8 @@ interpreter with ASE and `mace-torch` installed and a separate local model
 checkpoint. TorchANI requires an interpreter with ASE, PyTorch, and `torchani`.
 CHGNet requires an interpreter with `chgnet` and ASE installed. UMA requires
 `fairchem-core` and ASE, plus a local UMA checkpoint. MatGL requires an
-interpreter with MatGL and ASE, plus a local M3GNet potential. NequIP requires
+interpreter with MatGL and ASE, plus a local M3GNet potential. MatterSim requires
+Python 3.12 or 3.13 with MatterSim 1.2.5 and ASE, plus a local checkpoint. NequIP requires
 an interpreter with NequIP 0.19.3 through 0.19.x and ASE, plus a compatible
 compiled model. DeePMD-kit requires an interpreter with DeePMD-kit 3.2.1
 through 3.2.x, ASE, a compatible backend, and a local model. AIMNet2 requires
@@ -86,6 +87,7 @@ ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_MP_MOD
 ASE_WORKFLOWS_CHGNET_PYTHON=/path/to/chgnet-env/bin/python python -m pytest
 ASE_WORKFLOWS_UMA_PYTHON=/path/to/uma-env/bin/python ASE_WORKFLOWS_UMA_MODEL=/path/to/uma.pt python -m pytest
 ASE_WORKFLOWS_MATGL_PYTHON=/path/to/matgl-env/bin/python ASE_WORKFLOWS_MATGL_MODEL=/path/to/matgl-model python -m pytest
+ASE_WORKFLOWS_MATTERSIM_PYTHON=/path/to/mattersim-env/bin/python ASE_WORKFLOWS_MATTERSIM_MODEL=/path/to/mattersim.pth python -m pytest
 ASE_WORKFLOWS_NEQUIP_PYTHON=/path/to/nequip-env/bin/python ASE_WORKFLOWS_NEQUIP_MODEL=/path/to/silicon.nequip.pt2 python -m pytest
 ASE_WORKFLOWS_DEEPMD_PYTHON=/path/to/deepmd-env/bin/python ASE_WORKFLOWS_DEEPMD_MODEL=/path/to/water.pth python -m pytest
 ASE_WORKFLOWS_AIMNET2_PYTHON=/path/to/aimnet-env/bin/python ASE_WORKFLOWS_AIMNET2_MODEL=/path/to/aimnet2_wb97m_d3_0.pt python -m pytest
@@ -252,6 +254,11 @@ ase-single-point --geometry crystal.cif --output crystal-matgl \
   --engine matgl --executable /path/to/matgl-env/bin/python \
   --method M3GNet --basis none --charge 0 --multiplicity 1 \
   --matgl-model-dir /path/to/matgl-model --nprocs 1
+
+ase-single-point --geometry crystal.cif --output crystal-mattersim \
+  --engine mattersim --executable /path/to/mattersim-env/bin/python \
+  --method MatterSim --basis none --charge 0 --multiplicity 1 \
+  --mattersim-model-path /path/to/mattersim-v1.0.0-1M.pth --nprocs 1
 
 ase-single-point --geometry crystal.cif --output crystal-nequip \
   --engine nequip --executable /path/to/nequip-env/bin/python \
@@ -646,6 +653,29 @@ charges, magnetic moments, tags, velocities, and input metadata are ignored.
 Accuracy depends on the checkpoint and cannot be inferred from its name.
 Validate predictions against appropriate references. Only energy is exposed,
 not forces, stress, or optimization.
+
+MatterSim is a machine-learned potential, not an electronic-structure
+calculation. Install `mattersim==1.2.5` and ASE in a Python 3.12 or 3.13
+environment and pass its interpreter as `--executable`. Obtain a compatible
+M3GNet checkpoint separately from [MatterSim](https://github.com/microsoft/mattersim)
+and supply its local path with `--mattersim-model-path`. The workflow does not
+download the model. Check its provenance and terms, and use only a trusted
+checkpoint: loading it can execute code. The upstream model card identifies the
+official v1 checkpoints as MIT-licensed. The model checksum and package version
+are recorded; the workflow does not infer a model variant from the file name.
+CPU testing used the official v1.0.0-1M checkpoint, PyTorch 2.6.0, and
+PyTorch Geometric 2.8.1. CUDA has not been tested.
+
+Use `--method MatterSim --basis none --charge 0 --multiplicity 1`; basis,
+charge, and multiplicity are placeholders rather than electronic-state controls.
+Only fully periodic, unconstrained structures with a finite, full-rank cell
+are supported. Initial charges, magnetic moments, tags, velocities, and metadata
+are ignored. CPU is the default; `--mattersim-device cuda` selects CUDA and
+`--nprocs` sets PyTorch and BLAS/OpenMP thread counts. Element support depends
+on the checkpoint. MatterSim v1 is intended for materials; upstream cautions
+that surfaces, interfaces, long-range interactions, and organic polymers may
+be inaccurate. Validate results against appropriate references. Only energy is
+exposed, not forces, stress, or optimization.
 
 MatGL/M3GNet is a machine-learned potential, not an electronic-structure
 calculation. Install MatGL 4.1 or later and ASE in the Python environment
@@ -1050,6 +1080,9 @@ MatGL writes `geometry.json`, `matgl-input.json`, `matgl-result.json`, and
 files; metadata records the MatGL version and a combined fingerprint, computed
 as SHA-256 of their sorted, compact JSON checksum mapping. The model files
 are not copied.
+MatterSim writes `geometry.json`, `mattersim-input.json`,
+`mattersim-result.json`, and `mattersim-worker.log`; metadata records the
+MatterSim version and checkpoint SHA-256. The checkpoint is not copied.
 NequIP writes `geometry.json`, `nequip-input.json`, `nequip-result.json`, and
 `nequip-worker.log`; metadata records the NequIP version and compiled-model
 SHA-256. The model is not copied.
@@ -1171,6 +1204,10 @@ Optionally set `uma_device` to `"cpu"` or `"cuda"`.
 For MatGL, set `engine="matgl"`, `method="M3GNet"`, `basis="none"`, and
 `matgl_model_dir` to a trusted local potential directory. Optionally set
 `matgl_device` to `"cpu"` or `"cuda"`.
+
+For MatterSim, set `engine="mattersim"`, `method="MatterSim"`, `basis="none"`,
+and `mattersim_model_path` to a trusted local checkpoint. Optionally set
+`mattersim_device` to `"cpu"` or `"cuda"`.
 
 For NequIP, set `engine="nequip"`, `method="NequIP"`, `basis="none"`,
 `nequip_model_path` to a trusted compiled model, and the required
