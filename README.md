@@ -3,7 +3,7 @@
 A standalone Python API and CLI for **single-point energies** using ASE
 geometries. The electronic-structure engines are Gaussian, ORCA, NWChem, Psi4,
 PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
-Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and Molpro.
+Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, Molpro, and LightAIMD.
 MACE-OFF23, TorchANI's ANI-2x, AIMNet2, and AceFF provide machine-learned molecular potentials;
 MACE-MP, CHGNet, MatGL/M3GNet, MatterSim, and ORB provide machine-learned materials potentials. FAIR-Chem
 UMA and eSEN provide machine-learned potentials for molecules and materials. OpenMM,
@@ -59,6 +59,7 @@ and a local MLIP ViSNet zip archive in a separate environment. OpenMM
 requires an interpreter with `openmm` and ASE installed, plus a serialized
 OpenMM System. AMBER requires an interpreter with AmberTools `sander`,
 ParmEd, and ASE, plus a prepared AMBER topology.
+LightAIMD requires its executable and a local Basis Set Exchange STO-3G JSON file.
 Tests normally use simulated engines.
 GitHub Actions runs these tests on Python 3.10 through 3.14; tests requiring
 installed calculator engines are skipped in CI.
@@ -93,6 +94,7 @@ ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_MP_MOD
 ASE_WORKFLOWS_CHGNET_PYTHON=/path/to/chgnet-env/bin/python python -m pytest
 ASE_WORKFLOWS_UMA_PYTHON=/path/to/uma-env/bin/python ASE_WORKFLOWS_UMA_MODEL=/path/to/uma.pt python -m pytest
 ASE_WORKFLOWS_ESEN_PYTHON=/path/to/fairchem-env/bin/python ASE_WORKFLOWS_ESEN_MODEL=/path/to/esen_sm_conserving_all.pt python -m pytest
+ASE_WORKFLOWS_LIGHTAIMD_EXECUTABLE=/path/to/lightaimd ASE_WORKFLOWS_LIGHTAIMD_BASIS=/path/to/sto-3g.json python -m pytest
 ASE_WORKFLOWS_MATGL_PYTHON=/path/to/matgl-env/bin/python ASE_WORKFLOWS_MATGL_MODEL=/path/to/matgl-model python -m pytest
 ASE_WORKFLOWS_MATTERSIM_PYTHON=/path/to/mattersim-env/bin/python ASE_WORKFLOWS_MATTERSIM_MODEL=/path/to/mattersim.pth python -m pytest
 ASE_WORKFLOWS_ORB_PYTHON=/path/to/orb-env/bin/python ASE_WORKFLOWS_ORB_MODEL=/path/to/orb-v3.ckpt python -m pytest
@@ -310,6 +312,11 @@ ase-single-point --geometry water.xyz --output water-esen \
   --engine uma --executable /path/to/fairchem-env/bin/python \
   --method eSEN --basis none --charge 0 --multiplicity 1 \
   --uma-model-path /path/to/esen_sm_conserving_all.pt --uma-task omol --nprocs 1
+
+ase-single-point --geometry water.xyz --output water-lightaimd \
+  --engine lightaimd --executable /path/to/lightaimd \
+  --method HF --basis STO-3G --charge 0 --multiplicity 1 \
+  --lightaimd-basis-path /path/to/sto-3g.json --nprocs 1
 
 ase-single-point --geometry prepared.pdb --output openmm-energy \
   --engine openmm --executable /path/to/openmm-env/bin/python \
@@ -846,6 +853,27 @@ predictions. The eSEN checkpoint has not been tested here; an optional real
 comparison can be enabled using the `ASE_WORKFLOWS_ESEN_*` variables above.
 All UMA worker, device, and metadata conventions apply.
 
+Microsoft's [LightAIMD](https://github.com/microsoft/LightAIMD) is archived
+research software. Build it separately and supply its executable and a
+trusted [Basis Set Exchange](https://www.basissetexchange.org/) STO-3G
+JSON file containing all input elements. This workflow does not download the
+basis. It checks the JSON name and shell layout, but cannot verify that its
+numerical parameters are the official STO-3G values.
+
+The initial interface supports restricted HF only: `--method HF --basis
+STO-3G`, singlets with a positive even electron count, elements H through
+Ne, and nonperiodic unconstrained geometries. Charge is passed to LightAIMD.
+It uses a one-vector DIIS subspace to avoid instability observed with the
+default on H2; this may slow convergence and does not guarantee a ground
+state. It rejects nonconverged calculations and returns the last HF iteration
+in eV. `--nprocs 1` is required as a
+placeholder: LightAIMD creates its own
+thread pool based on available system CPUs, and this option does **not**
+limit those threads. BLAS/OpenMP thread variables are set to one. Use care on
+shared machines. Inputs and results should be checked independently; only
+single-point energies are exposed. A CPU build of the archived source was
+compared with PySCF for H2, H2O, and H3+.
+
 OpenMM evaluates a pre-parameterized molecular mechanics System, not a
 quantum-chemistry calculation. Install `openmm` and ASE in the Python
 environment passed as `--executable`, and supply an OpenMM
@@ -1191,6 +1219,9 @@ SHA-256. The checkpoint is not copied.
 MLIP writes `geometry.xyz`, `mlip-input.json`, `mlip-result.json`, and
 `mlip-worker.log`; metadata records the MLIP version and archive SHA-256.
 The archive is not copied.
+LightAIMD writes `geometry.xyz`, a snapshot `lightaimd-basis.json`, and
+`lightaimd.log`; metadata records the executable and basis SHA-256 digests.
+The archived executable does not report a version.
 MatGL writes `geometry.json`, `matgl-input.json`, `matgl-result.json`, and
 `matgl-worker.log`. The result records SHA-256 checksums for all three model
 files; metadata records the MatGL version and a combined fingerprint, computed
@@ -1326,6 +1357,9 @@ Optionally set `uma_device` to `"cpu"` or `"cuda"`.
 For molecular eSEN, use the same `engine="uma"` configuration with
 `method="eSEN"` and `uma_task="omol"`; supply the eSEN checkpoint as
 `uma_model_path`.
+
+For LightAIMD, set `engine="lightaimd"`, `method="HF"`, `basis="STO-3G"`,
+and `lightaimd_basis_path` to the local BSE JSON file.
 
 For MatGL, set `engine="matgl"`, `method="M3GNet"`, `basis="none"`, and
 `matgl_model_dir` to a trusted local potential directory. Optionally set

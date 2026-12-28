@@ -28,6 +28,7 @@ from ase.io.aims import write_control
 from ase.units import Bohr, Hartree, Rydberg, kcal, mol
 
 from ._gromacs import run_gromacs
+from ._lightaimd import read_basis as read_lightaimd_basis, run_lightaimd
 
 
 _XTB_METHODS = {"gfn0-xtb": 0, "gfn1-xtb": 1, "gfn2-xtb": 2}
@@ -103,6 +104,7 @@ class SinglePointConfig:
     gromacs_tpr_path: str | None = None
     amber_topology_path: str | None = None
     mlip_model_path: str | None = None
+    lightaimd_basis_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -175,8 +177,8 @@ def _siesta_valence_electrons(atoms: Atoms, pseudos: dict[str, str]) -> int:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "mattersim", "orb", "nequip", "deepmd", "aimnet2", "aceff", "mlip", "molpro", "gromacs", "amber"):
-        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, mopac, openmolcas, dalton, cfour, siesta, mace_off, torchani, mace_mp, chgnet, openmm, uma, matgl, mattersim, orb, nequip, deepmd, aimnet2, aceff, mlip, molpro, gromacs, or amber.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "mattersim", "orb", "nequip", "deepmd", "aimnet2", "aceff", "mlip", "lightaimd", "molpro", "gromacs", "amber"):
+        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, mopac, openmolcas, dalton, cfour, siesta, mace_off, torchani, mace_mp, chgnet, openmm, uma, matgl, mattersim, orb, nequip, deepmd, aimnet2, aceff, mlip, lightaimd, molpro, gromacs, or amber.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -193,6 +195,22 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             raise ValueError("DFT-D4 requires an uncorrected HF, PBE, or B3LYP base method.")
         if not isinstance(config.dftd4_python, str) or not shutil.which(config.dftd4_python):
             raise FileNotFoundError(f"DFT-D4 Python interpreter not found or not executable: {config.dftd4_python}")
+    if config.engine == "lightaimd":
+        if config.method.upper() != "HF" or config.basis.lower() != "sto-3g" or config.multiplicity != 1:
+            raise ValueError("LightAIMD requires HF, STO-3G, and multiplicity 1.")
+        if config.nprocs != 1:
+            raise ValueError("LightAIMD requires nprocs=1 as a placeholder; its thread pool is not configurable.")
+        if not len(atoms) or np.any(atoms.numbers < 1) or np.any(atoms.numbers > 10):
+            raise ValueError("LightAIMD currently supports elements H through Ne.")
+        electrons = int(atoms.numbers.sum()) - config.charge
+        orbitals = sum(1 if number <= 2 else 5 for number in atoms.numbers)
+        if electrons < 2 or electrons % 2 or electrons > 2 * orbitals:
+            raise ValueError("LightAIMD requires a positive even electron count within the basis capacity.")
+        if not isinstance(config.lightaimd_basis_path, str):
+            raise ValueError("LightAIMD requires a local STO-3G BSE JSON basis file.")
+        read_lightaimd_basis(atoms, config.lightaimd_basis_path)
+    elif config.lightaimd_basis_path is not None:
+        raise ValueError("LightAIMD-specific options can only be used with the LightAIMD engine.")
     if config.engine == "mlip":
         if config.method.lower() != "visnet" or config.basis.lower() != "none":
             raise ValueError("MLIP requires method ViSNet and basis none.")
@@ -972,6 +990,8 @@ def _settings(config: SinglePointConfig) -> dict:
         del settings["aceff_device"]
     if config.engine != "mlip":
         del settings["mlip_model_path"]
+    if config.engine != "lightaimd":
+        del settings["lightaimd_basis_path"]
     if config.engine != "gromacs":
         del settings["gromacs_tpr_path"]
     if config.engine != "amber":
@@ -2266,7 +2286,13 @@ def run_single_point(
     siesta_version = None
     vasp_result = None
     gromacs_result = None
-    if config.engine == "gromacs":
+    lightaimd_result = None
+    if config.engine == "lightaimd":
+        assert config.lightaimd_basis_path is not None
+        lightaimd_result = run_lightaimd(work, output, executable, config.lightaimd_basis_path, config.charge)
+        energy = lightaimd_result[0]
+        log = output / "lightaimd.log"
+    elif config.engine == "gromacs":
         assert config.gromacs_tpr_path is not None
         gromacs_result = run_gromacs(work, output, executable, config.gromacs_tpr_path, config.nprocs)
         energy = gromacs_result[0]
@@ -2384,7 +2410,7 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "mattersim", "orb", "nequip", "deepmd", "aimnet2", "aceff", "mlip", "amber", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "molpro", "gromacs"):
+    if config.engine not in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "mattersim", "orb", "nequip", "deepmd", "aimnet2", "aceff", "mlip", "lightaimd", "amber", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "molpro", "gromacs"):
         if config.dftd4_python is not None:
             write(output / "geometry.xyz", atoms, format="xyz", fmt="% .17g")
         else:
@@ -2403,6 +2429,9 @@ def run_single_point(
         "resolved_executable": str(executable),
         "ase_version": python_result["ase_version"] if python_result is not None else version("ase"),
     }
+    if lightaimd_result is not None:
+        metadata_data["lightaimd_basis_sha256"] = lightaimd_result[1]
+        metadata_data["lightaimd_executable_sha256"] = lightaimd_result[2]
     if dftd4_result is not None:
         metadata_data["base_energy_ev"] = base_energy
         metadata_data["dftd4_energy_ev"] = dftd4_result[0]
