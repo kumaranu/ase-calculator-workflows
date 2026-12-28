@@ -355,10 +355,15 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
     elif config.matgl_model_dir is not None or config.matgl_device is not None:
         raise ValueError("MatGL-specific options can only be used with the MatGL engine.")
     if config.engine == "uma":
-        if config.method.upper() != "UMA" or config.basis.lower() != "none":
-            raise ValueError("UMA requires method UMA and basis none.")
+        if config.method.upper() not in ("UMA", "ESEN") or config.basis.lower() != "none":
+            raise ValueError("FAIR-Chem requires method UMA or eSEN and basis none.")
         if config.uma_task not in ("omol", "omat", "oc20", "oc22", "oc25", "odac", "omc"):
             raise ValueError("UMA requires a supported task: omol, omat, oc20, oc22, oc25, odac, or omc.")
+        if config.method.upper() == "ESEN":
+            if config.uma_task != "omol" or config.charge != 0 or config.multiplicity != 1:
+                raise ValueError("eSEN currently requires task omol, charge 0, and multiplicity 1.")
+            if atoms.pbc.any():
+                raise ValueError("eSEN omol requires a non-periodic geometry.")
         if config.uma_task == "omol":
             if not -100 <= config.charge <= 100 or config.multiplicity > 100:
                 raise ValueError("UMA omol charge must be between -100 and 100 and multiplicity at most 100.")

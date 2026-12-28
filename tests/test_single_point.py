@@ -4405,6 +4405,70 @@ def test_uma_cli(tmp_path, fake_uma, uma_model, capsys):
     assert json.loads((tmp_path / "run" / "uma-recorded.json").read_text())["info"] == {"charge": 0, "spin": 1}
 
 
+def test_esen_cli(tmp_path, fake_uma, uma_model, capsys):
+    geometry = tmp_path / "water.xyz"
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
+    write(geometry, atoms)
+    assert main(["--geometry", str(geometry), "--output", str(tmp_path / "run"),
+                 "--engine", "uma", "--executable", sys.executable, "--method", "eSEN",
+                 "--basis", "none", "--charge", "0", "--multiplicity", "1",
+                 "--uma-model-path", uma_model, "--uma-task", "omol"]) == 0
+    recorded = json.loads((tmp_path / "run" / "uma-recorded.json").read_text())
+    assert recorded["predictor"]["path"] == uma_model
+    assert recorded["task"] == "omol" and recorded["info"] == {"charge": 0, "spin": 1}
+    metadata = json.loads((tmp_path / "run" / "metadata.json").read_text())
+    assert metadata["settings"]["method"] == "eSEN"
+    assert metadata["uma_model_sha256"] == hashlib.sha256(Path(uma_model).read_bytes()).hexdigest()
+    assert "Energy:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("overrides", [
+    {"uma_task": "omat"}, {"charge": 1, "multiplicity": 2}, {"multiplicity": 3},
+])
+def test_esen_invalid_settings(tmp_path, uma_model, overrides):
+    with pytest.raises(ValueError, match="eSEN"):
+        run_single_point(Atoms("H2"), tmp_path / "run",
+                         uma_config(sys.executable, uma_model, method="eSEN", **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+def test_esen_rejects_periodic_geometry(tmp_path, uma_model):
+    with pytest.raises(ValueError, match="non-periodic"):
+        run_single_point(Atoms("H2", cell=[5, 5, 5], pbc=True), tmp_path / "run",
+                         uma_config(sys.executable, uma_model, method="eSEN"))
+    assert not (tmp_path / "run").exists()
+
+
+def test_installed_esen_matches_direct_calculation(tmp_path):
+    python = os.environ.get("ASE_WORKFLOWS_ESEN_PYTHON")
+    model = os.environ.get("ASE_WORKFLOWS_ESEN_MODEL")
+    if not python or not model:
+        pytest.skip("Set ASE_WORKFLOWS_ESEN_PYTHON and ASE_WORKFLOWS_ESEN_MODEL")
+    atoms = Atoms("H2O", positions=[[0, 0, 0], [0.76, 0.58, 0], [-0.76, 0.58, 0]])
+    result = run_single_point(atoms, tmp_path / "run",
+                              uma_config(python, model, method="eSEN", nprocs=1))
+    direct = """
+import json
+from ase.io import read
+from fairchem.core import FAIRChemCalculator
+from fairchem.core.units.mlip_unit import load_predict_unit
+import torch
+torch.set_num_threads(1)
+atoms = read(GEOMETRY)
+atoms.info.update(charge=0, spin=1)
+predictor = load_predict_unit(MODEL, device="cpu", inference_settings="single_point")
+atoms.calc = FAIRChemCalculator(predictor, task_name="omol")
+print(json.dumps({"energy": atoms.get_potential_energy()}))
+""".replace("GEOMETRY", repr(str(result.output_dir / "geometry.json"))).replace(
+        "MODEL", repr(str(Path(model).resolve())))
+    env = os.environ.copy()
+    env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    process = subprocess.run([python, "-c", direct], cwd=tmp_path, env=env, text=True,
+                             capture_output=True, check=True)
+    assert result.energy_ev == pytest.approx(json.loads(process.stdout.splitlines()[-1])["energy"], abs=1e-5)
+    assert atoms.calc is None
+
+
 @pytest.mark.parametrize("task", ["omol", "omat"])
 def test_installed_uma_matches_direct_calculation(tmp_path, task):
     python = os.environ.get("ASE_WORKFLOWS_UMA_PYTHON")

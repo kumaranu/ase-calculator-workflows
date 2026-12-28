@@ -6,7 +6,7 @@ PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
 Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and Molpro.
 MACE-OFF23, TorchANI's ANI-2x, AIMNet2, and AceFF provide machine-learned molecular potentials;
 MACE-MP, CHGNet, MatGL/M3GNet, MatterSim, and ORB provide machine-learned materials potentials. FAIR-Chem
-UMA provides machine-learned potentials for molecules and materials. OpenMM,
+UMA and eSEN provide machine-learned potentials for molecules and materials. OpenMM,
 AMBER, and experimental GROMACS support evaluate user-parameterized molecular mechanics systems. NequIP, DeePMD-kit, and InstaDeep MLIP ViSNet
 run user-supplied machine-learned potentials. LAMMPS
 supports a classical Lennard-Jones model for single-element atomic clusters.
@@ -41,8 +41,8 @@ Python interpreter with ASE and the chosen engine installed; for Psi4 this
 is not the Psi4 command-line executable. MACE-OFF and MACE-MP require a Python
 interpreter with ASE and `mace-torch` installed and a separate local model
 checkpoint. TorchANI requires an interpreter with ASE, PyTorch, and `torchani`.
-CHGNet requires an interpreter with `chgnet` and ASE installed. UMA requires
-`fairchem-core` and ASE, plus a local UMA checkpoint. MatGL requires an
+CHGNet requires an interpreter with `chgnet` and ASE installed. UMA and eSEN
+require `fairchem-core` and ASE, plus a local compatible checkpoint. MatGL requires an
 interpreter with MatGL and ASE, plus a local M3GNet potential. MatterSim requires
 Python 3.12 or 3.13 with MatterSim 1.2.5 and ASE, plus a local checkpoint. ORB
 requires Python 3.12 or later with `orb-models==0.7.0`, ASE, and a local
@@ -92,6 +92,7 @@ ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_OFF_MO
 ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_MP_MODEL=/path/to/mace-mp.model python -m pytest
 ASE_WORKFLOWS_CHGNET_PYTHON=/path/to/chgnet-env/bin/python python -m pytest
 ASE_WORKFLOWS_UMA_PYTHON=/path/to/uma-env/bin/python ASE_WORKFLOWS_UMA_MODEL=/path/to/uma.pt python -m pytest
+ASE_WORKFLOWS_ESEN_PYTHON=/path/to/fairchem-env/bin/python ASE_WORKFLOWS_ESEN_MODEL=/path/to/esen_sm_conserving_all.pt python -m pytest
 ASE_WORKFLOWS_MATGL_PYTHON=/path/to/matgl-env/bin/python ASE_WORKFLOWS_MATGL_MODEL=/path/to/matgl-model python -m pytest
 ASE_WORKFLOWS_MATTERSIM_PYTHON=/path/to/mattersim-env/bin/python ASE_WORKFLOWS_MATTERSIM_MODEL=/path/to/mattersim.pth python -m pytest
 ASE_WORKFLOWS_ORB_PYTHON=/path/to/orb-env/bin/python ASE_WORKFLOWS_ORB_MODEL=/path/to/orb-v3.ckpt python -m pytest
@@ -304,6 +305,11 @@ ase-single-point --geometry water.xyz --output water-uma \
   --engine uma --executable /path/to/uma-env/bin/python \
   --method UMA --basis none --charge 0 --multiplicity 1 \
   --uma-model-path /path/to/uma.pt --uma-task omol --nprocs 1
+
+ase-single-point --geometry water.xyz --output water-esen \
+  --engine uma --executable /path/to/fairchem-env/bin/python \
+  --method eSEN --basis none --charge 0 --multiplicity 1 \
+  --uma-model-path /path/to/esen_sm_conserving_all.pt --uma-task omol --nprocs 1
 
 ase-single-point --geometry prepared.pdb --output openmm-energy \
   --engine openmm --executable /path/to/openmm-env/bin/python \
@@ -826,6 +832,20 @@ The `omol` training data are nonperiodic; periodic predictions require
 particular care. Predictions can be unreliable outside the model's training
 domain. Only energy is exposed, not forces, stress, or optimization.
 
+FAIR-Chem eSEN uses the same worker as UMA. Supply a trusted local molecular
+eSEN checkpoint, such as `esen_sm_conserving_all.pt` from
+[OMol25](https://huggingface.co/facebook/OMol25), with `--uma-model-path`;
+the official weights are gated and have their own license. Use `--engine uma
+--method eSEN --basis none --uma-task omol --charge 0 --multiplicity 1`.
+This initial integration accepts only neutral singlet, nonperiodic,
+unconstrained geometries with an even electron count. It passes charge and
+spin to FAIR-Chem but does not establish whether the model uses them.
+The loader does not verify checkpoint architecture, training domain, or
+energy reference; select the appropriate model and independently validate
+predictions. The eSEN checkpoint has not been tested here; an optional real
+comparison can be enabled using the `ASE_WORKFLOWS_ESEN_*` variables above.
+All UMA worker, device, and metadata conventions apply.
+
 OpenMM evaluates a pre-parameterized molecular mechanics System, not a
 quantum-chemistry calculation. Install `openmm` and ASE in the Python
 environment passed as `--executable`, and supply an OpenMM
@@ -1302,6 +1322,10 @@ For AMBER, set `engine="amber"`, `method="AMBER"`, `basis="none"`, and
 For UMA, set `engine="uma"`, `method="UMA"`, `basis="none"`,
 `uma_model_path` to a trusted checkpoint, and `uma_task` to the desired task.
 Optionally set `uma_device` to `"cpu"` or `"cuda"`.
+
+For molecular eSEN, use the same `engine="uma"` configuration with
+`method="eSEN"` and `uma_task="omol"`; supply the eSEN checkpoint as
+`uma_model_path`.
 
 For MatGL, set `engine="matgl"`, `method="M3GNet"`, `basis="none"`, and
 `matgl_model_dir` to a trusted local potential directory. Optionally set

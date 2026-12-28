@@ -62,7 +62,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="OpenMM platform (default: CPU)")
     parser.add_argument("--gromacs-tpr-path", help="Path to a prepared GROMACS TPR topology")
     parser.add_argument("--amber-topology-path", help="Path to a prepared AMBER prmtop")
-    parser.add_argument("--uma-model-path", help="Path to a trusted local UMA checkpoint")
+    parser.add_argument("--uma-model-path", help="Path to a trusted local FAIR-Chem UMA or eSEN checkpoint")
     parser.add_argument("--uma-task", choices=("omol", "omat", "oc20", "oc22", "oc25", "odac", "omc"),
                         help="UMA task matching the application and checkpoint")
     parser.add_argument("--uma-device", choices=("cpu", "cuda"), help="UMA inference device (default: cpu)")
