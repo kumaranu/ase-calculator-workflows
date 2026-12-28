@@ -5,7 +5,8 @@ geometries. The electronic-structure engines are Gaussian, ORCA, NWChem, Psi4,
 PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
 Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, and SIESTA.
 MACE-OFF23 and TorchANI's ANI-2x provide machine-learned molecular potentials;
-MACE-MP and CHGNet provide machine-learned materials potentials. LAMMPS
+MACE-MP and CHGNet provide machine-learned materials potentials. OpenMM
+evaluates user-parameterized molecular mechanics systems. LAMMPS
 supports a classical Lennard-Jones model for single-element atomic clusters.
 This is separate from the docking website and can be integrated later. Other
 calculators and workflows are not yet implemented.
@@ -36,7 +37,9 @@ Python interpreter with ASE and the chosen engine installed; for Psi4 this
 is not the Psi4 command-line executable. MACE-OFF and MACE-MP require a Python
 interpreter with ASE and `mace-torch` installed and a separate local model
 checkpoint. TorchANI requires an interpreter with ASE, PyTorch, and `torchani`.
-CHGNet requires an interpreter with `chgnet` and ASE installed.
+CHGNet requires an interpreter with `chgnet` and ASE installed. OpenMM
+requires an interpreter with `openmm` and ASE installed, plus a serialized
+OpenMM System.
 Tests normally use simulated engines.
 GitHub Actions runs these tests on Python 3.10 through 3.14; tests requiring
 installed calculator engines are skipped in CI.
@@ -68,6 +71,7 @@ ASE_WORKFLOWS_SIESTA_EXECUTABLE=/path/to/siesta ASE_WORKFLOWS_SIESTA_PSEUDOS=/pa
 ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_OFF_MODEL=/path/to/MACE-OFF23_small.model python -m pytest
 ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_MP_MODEL=/path/to/mace-mp.model python -m pytest
 ASE_WORKFLOWS_CHGNET_PYTHON=/path/to/chgnet-env/bin/python python -m pytest
+ASE_WORKFLOWS_OPENMM_PYTHON=/path/to/openmm-env/bin/python python -m pytest
 ASE_WORKFLOWS_TORCHANI_PYTHON=/path/to/torchani-env/bin/python python -m pytest
 ASE_WORKFLOWS_LAMMPS_EXECUTABLE=/path/to/lmp python -m pytest
 ```
@@ -211,6 +215,11 @@ ase-single-point --geometry crystal.cif --output crystal-chgnet \
   --engine chgnet --executable /path/to/chgnet-env/bin/python \
   --method CHGNet --basis none --charge 0 --multiplicity 1 --nprocs 1
 
+ase-single-point --geometry prepared.pdb --output openmm-energy \
+  --engine openmm --executable /path/to/openmm-env/bin/python \
+  --method OpenMM --basis none --charge 0 --multiplicity 1 \
+  --openmm-system-path system.xml --nprocs 1
+
 ase-single-point --geometry argon.xyz --output argon-lammps \
   --engine lammps --executable /path/to/lmp --method LJ --basis none \
   --lammps-epsilon 0.0103 --lammps-sigma 3.4 --lammps-cutoff 8.5 \
@@ -218,7 +227,8 @@ ase-single-point --geometry argon.xyz --output argon-lammps \
 ```
 
 Input must have exactly one geometry, explicit atoms including hydrogens, and
-finite coordinates. Inputs must be nonperiodic except for MACE-MP and CHGNet.
+finite coordinates. Inputs must be nonperiodic except for MACE-MP, CHGNet,
+and OpenMM.
 The method and basis must each be a single
 engine-specific token; arbitrary engine input blocks are not supported. For
 electronic-structure engines, charge is the total integer charge and
@@ -461,6 +471,47 @@ selects CUDA, and `--nprocs` sets PyTorch and BLAS/OpenMP thread counts.
 CHGNet uses float32 internally. Predictions can be unreliable outside the
 training domain; validate against appropriate references.
 
+OpenMM evaluates a pre-parameterized molecular mechanics System, not a
+quantum-chemistry calculation. Install `openmm` and ASE in the Python
+environment passed as `--executable`, and supply an OpenMM
+[`XmlSerializer`](https://docs.openmm.org/latest/userguide/theory/05_other_features.html#xmlserializer)
+**System** XML using `--openmm-system-path`. A force-field definition XML
+alone is not a serialized System. For example, a prepared, nonperiodic PDB
+whose residues and atoms match an installed force field can be parameterized
+separately:
+
+```python
+from pathlib import Path
+import openmm
+from openmm import app
+
+pdb = app.PDBFile("prepared.pdb")
+forcefield = app.ForceField("amber14-all.xml")
+system = forcefield.createSystem(pdb.topology, nonbondedMethod=app.NoCutoff, constraints=None)
+Path("system.xml").write_text(openmm.XmlSerializer.serialize(system))
+```
+
+Use the **same atoms in the same order** in the geometry and System. The
+workflow checks particle count but cannot verify atom identity, order, bonds,
+force-field assignments, or parameters; a mismatched System can produce
+incorrect energies. Virtual sites and ASE-constrained geometries are rejected.
+System constraints are not applied or checked: the supplied positions are
+evaluated as-is. The System's default global parameters and time zero are used.
+The geometry must be nonperiodic or fully periodic, matching the System's
+periodic forces. For periodic input, its finite, reduced triclinic cell vectors
+override the System's default box. Partial periodicity is unsupported.
+
+Use `--method OpenMM --basis none --charge 0 --multiplicity 1`; basis, charge,
+and multiplicity are placeholders. Charges and all force parameters come
+from the System, not the geometry or those placeholders. Geometry velocities,
+initial charges, and magnetic moments are ignored. The default platform is
+CPU; `--openmm-platform` can select CPU, Reference, CUDA, or OpenCL if
+installed. `--nprocs` sets CPU platform threads; it must be 1 on other
+platforms. The returned potential energy is converted from kJ/mol to eV.
+No dynamics, minimization, forces, or stress are exposed. Validate the
+parameterized System and results independently. The CPU and Reference
+platforms were tested with OpenMM 8.2.
+
 TorchANI provides the pretrained [ANI-2x](https://aiqm.github.io/torchani/)
 ensemble, a short-range machine-learned potential, not a quantum-chemistry
 calculation. Install TorchANI, PyTorch, and ASE in the Python environment
@@ -605,7 +656,7 @@ parameters and method are suitable for the system; use DFTB+ directly for
 additional methods and spin-polarized calculations.
 
 The output directory must not already exist. It contains engine input/output
-files, `geometry.xyz` (or `geometry.json` for MACE-MP and CHGNet), and `metadata.json` with the settings, ASE version, and
+files, `geometry.xyz` (or `geometry.json` for MACE-MP, CHGNet, and OpenMM), and `metadata.json` with the settings, ASE version, and
 energy in eV. Psi4 and PySCF also write input settings, calculator output,
 worker logs, and results, and record the worker's ASE and engine versions in
 metadata. PySCF also writes an SCF checkpoint. xTB writes `xtb.log` and
@@ -656,6 +707,9 @@ CHGNet writes `geometry.json`, `chgnet-input.json`, `chgnet-result.json`, and
 `chgnet-worker.log`. Metadata records the package version, model version, and
 a SHA-256 fingerprint of the loaded model state (tensor names, types, shapes,
 and data).
+OpenMM writes `geometry.json`, `openmm-input.json`, `openmm-result.json`, and
+`openmm-worker.log`; metadata records the OpenMM version and a SHA-256
+checksum of the System XML bytes used. The System XML is not copied.
 TorchANI writes `torchani-input.json`, `torchani-result.json`, and
 `torchani-worker.log`; metadata records the TorchANI version and a SHA-256
 fingerprint of the loaded model state (tensor names, types, shapes, and data).
@@ -668,7 +722,7 @@ licensed files; handle and share it according to your VASP license.
 The engine may create additional files. Metadata is written last; failure can
 leave a partial directory without metadata. Gaussian and ORCA must report
 normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and LAMMPS; NWChem must report its timing
-marker, and the Psi4, PySCF, GPAW, MACE-OFF, MACE-MP, CHGNet, and TorchANI Python calls must return successfully. PySCF,
+marker, and the Psi4, PySCF, GPAW, MACE-OFF, MACE-MP, CHGNet, OpenMM, and TorchANI Python calls must return successfully. PySCF,
 CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, ABINIT, FHI-aims, MOPAC, OpenMolcas, Dalton, CFOUR, and SIESTA must also converge their SCF calculations. All engines must return a
 finite energy, but these checks do not establish scientific validity. Check
 the original engine output and convergence.
@@ -741,6 +795,10 @@ and `mace_model_path` to a trusted local checkpoint. `mace_device` is optional.
 
 For CHGNet, set `engine="chgnet"`, `method="CHGNet"`, and `basis="none"`.
 Optionally set `chgnet_device` to `"cpu"` or `"cuda"`.
+
+For OpenMM, set `engine="openmm"`, `method="OpenMM"`, `basis="none"`, and
+`openmm_system_path` to a serialized System XML. Optionally select
+`openmm_platform`.
 
 For ANI-2x, set `engine="torchani"`, `method="ANI-2x"`, and `basis="none"`.
 Optionally set `torchani_device` to `"cpu"` or `"cuda"`.
