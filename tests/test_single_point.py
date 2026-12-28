@@ -2755,6 +2755,37 @@ def fake_pyscf(tmp_path, monkeypatch):
 
 
 @pytest.fixture
+def fake_dftd4(tmp_path, monkeypatch):
+    package = tmp_path / "dftd4"
+    package.mkdir()
+    (package / "__init__.py").write_text('__version__ = "test-dftd4"\n')
+    (package / "ase.py").write_text("""\
+import json
+import os
+from pathlib import Path
+from ase.calculators.calculator import Calculator, all_changes
+
+class DFTD4(Calculator):
+    implemented_properties = ["energy"]
+    def __init__(self, method):
+        super().__init__()
+        self.method = method
+    def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        if os.environ.get("FAKE_DFTD4_FAILURE"):
+            raise RuntimeError("simulated DFT-D4 failure")
+        Path("dftd4-recorded.json").write_text(json.dumps({
+            "method": self.method, "charge": atoms.get_initial_charges().sum(),
+            "positions": atoms.positions.tolist(), "symbols": atoms.get_chemical_symbols(),
+            "environment": [os.environ.get(name) for name in
+                            ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
+        }))
+        self.results["energy"] = float(os.environ.get("FAKE_DFTD4_ENERGY", "-0.125"))
+""")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path), prepend=os.pathsep)
+
+
+@pytest.fixture
 def fake_gpaw(tmp_path, monkeypatch):
     (tmp_path / "gpaw.py").write_text(FAKE_GPAW)
     monkeypatch.setenv("PYTHONPATH", str(tmp_path), prepend=os.pathsep)
@@ -4050,6 +4081,131 @@ def test_pyscf_unsupported_method_is_rejected(tmp_path, molecule):
     with pytest.raises(ValueError, match="PySCF method"):
         run_single_point(molecule, output, config("pyscf", sys.executable, method="MP2"))
     assert not output.exists()
+
+
+@pytest.mark.parametrize("method,charge,multiplicity", [
+    ("HF", 0, 1), ("pbe", 1, 2), ("B3LYP", -1, 2),
+])
+def test_dftd4_correction(tmp_path, fake_pyscf, fake_dftd4, method, charge, multiplicity):
+    atoms = Atoms("H2", positions=[[0.123456789123456, 0, 0], [0, 0, 0.741234567891234]])
+    atoms.set_initial_charges([0.75, -0.75])
+    output = tmp_path / "run with spaces"
+    result = run_single_point(
+        atoms, output, config("pyscf", sys.executable, method=method, charge=charge,
+                              multiplicity=multiplicity, dftd4_python=sys.executable))
+    recorded = json.loads((output / "dftd4-recorded.json").read_text())
+    base = json.loads((output / "pyscf.log").read_text())
+    metadata = json.loads(result.metadata.read_text())
+    assert recorded["method"] == method.lower() and recorded["charge"] == charge
+    assert recorded["symbols"] == ["H", "H"]
+    assert recorded["positions"] == [atom[1] for atom in base["atom"]]
+    assert recorded["environment"] == ["2"] * 3
+    assert atoms.get_initial_charges() == pytest.approx([0.75, -0.75])
+    assert result.energy_ev == pytest.approx(-1.1 * Hartree - 0.125)
+    assert metadata["base_energy_ev"] == pytest.approx(-1.1 * Hartree)
+    assert metadata["dftd4_energy_ev"] == -0.125
+    assert metadata["dftd4_version"] == "test-dftd4"
+    assert metadata["dftd4_resolved_python"] == str(Path(sys.executable).absolute())
+
+
+@pytest.mark.parametrize("engine,output", [
+    ("gaussian", GAUSSIAN_OUTPUT), ("orca", ORCA_OUTPUT),
+    ("nwchem", NWCHEM_OUTPUT), ("psi4", None),
+])
+def test_dftd4_other_supported_bases(tmp_path, molecule, fake_psi4, fake_dftd4, engine, output):
+    program = executable(tmp_path, output) if output is not None else sys.executable
+    result = run_single_point(molecule, tmp_path / "run", config(
+        engine, program, nprocs=1, dftd4_python=sys.executable))
+    assert result.energy_ev == pytest.approx(-1.1 * Hartree - 0.125)
+    assert json.loads(result.metadata.read_text())["dftd4_energy_ev"] == -0.125
+
+
+@pytest.mark.parametrize("engine,method", [
+    ("xtb", "GFN2-xTB"), ("uma", "UMA"), ("pyscf", "B3LYP-D4"), ("orca", "wB97X-D"),
+])
+def test_dftd4_rejects_unsupported_base(tmp_path, molecule, engine, method):
+    with pytest.raises(ValueError, match="DFT-D4"):
+        run_single_point(molecule, tmp_path / "run", config(
+            engine, sys.executable, method=method, dftd4_python=sys.executable))
+    assert not (tmp_path / "run").exists()
+
+
+def test_dftd4_rejects_missing_python(tmp_path, molecule):
+    with pytest.raises(FileNotFoundError, match="DFT-D4 Python interpreter"):
+        run_single_point(molecule, tmp_path / "run",
+                         config("pyscf", sys.executable, dftd4_python=str(tmp_path / "missing")))
+    assert not (tmp_path / "run").exists()
+
+
+@pytest.mark.parametrize("variable,value,message", [
+    ("FAKE_DFTD4_FAILURE", "1", "simulated DFT-D4 failure"),
+    ("FAKE_DFTD4_ENERGY", "nan", "finite energy"),
+])
+def test_dftd4_failure(tmp_path, molecule, fake_pyscf, fake_dftd4, monkeypatch,
+                       variable, value, message):
+    monkeypatch.setenv(variable, value)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="DFT-D4 worker failed"):
+        run_single_point(molecule, output, config("pyscf", sys.executable, dftd4_python=sys.executable))
+    assert message in (output / "dftd4-worker.log").read_text()
+    assert not (output / "metadata.json").exists()
+
+
+def test_dftd4_not_run_after_base_failure(tmp_path, molecule, fake_pyscf, fake_dftd4, monkeypatch):
+    monkeypatch.setenv("FAKE_PYSCF_UNCONVERGED", "1")
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="PySCF worker failed"):
+        run_single_point(molecule, output, config("pyscf", sys.executable, dftd4_python=sys.executable))
+    assert not (output / "dftd4-worker.log").exists()
+    assert not (output / "metadata.json").exists()
+
+
+def test_dftd4_cli(tmp_path, fake_pyscf, fake_dftd4, capsys):
+    xyz = tmp_path / "h2.xyz"
+    xyz.write_text("2\nhydrogen\nH 0 0 0\nH 0 0 0.74\n")
+    args = ["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+            "--engine", "pyscf", "--executable", sys.executable, "--method", "PBE",
+            "--basis", "STO-3G", "--charge", "0", "--multiplicity", "1",
+            "--dftd4-python", sys.executable]
+    assert main(args) == 0
+    assert "Energy:" in capsys.readouterr().out
+    assert json.loads((tmp_path / "run" / "dftd4-recorded.json").read_text())["method"] == "pbe"
+
+
+@pytest.mark.parametrize("symbols,positions,charge,method", [
+    ("H2", [[0, 0, 0], [0, 0, 0.74]], 0, "HF"),
+    ("HeH", [[0, 0, 0], [0, 0, 0.8]], 1, "PBE"),
+])
+def test_installed_dftd4_matches_pyscf_plugin(tmp_path, symbols, positions, charge, method):
+    python = os.environ.get("ASE_WORKFLOWS_DFTD4_PYTHON")
+    if not python:
+        pytest.skip("Set ASE_WORKFLOWS_DFTD4_PYTHON to a Python with ASE, PySCF, and dftd4")
+    atoms = Atoms(symbols, positions=positions)
+    result = run_single_point(atoms, tmp_path / "run", config(
+        "pyscf", python, method=method, charge=charge, nprocs=1, dftd4_python=python))
+    direct = """
+import json
+from pyscf import dft, gto, lib, scf
+from dftd4.pyscf import energy, DFTD4Dispersion
+from ase.units import Hartree
+lib.num_threads(1)
+mol = gto.M(atom=ATOMS, basis="sto-3g", charge=CHARGE, spin=0, verbose=0)
+mf = scf.RHF(mol) if METHOD == "HF" else dft.RKS(mol)
+if METHOD != "HF":
+    mf.xc = METHOD
+total = energy(mf).kernel()
+correction = DFTD4Dispersion(mol, xc=METHOD).kernel()[0]
+print(json.dumps({"total": float(total * Hartree), "correction": float(correction * Hartree)}))
+""".replace("ATOMS", repr(list(zip(atoms.get_chemical_symbols(), positions)))).replace(
+        "CHARGE", repr(charge)).replace("METHOD", repr(method))
+    env = os.environ.copy()
+    env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    process = subprocess.run([python, "-c", direct], cwd=tmp_path, env=env, text=True,
+                             capture_output=True, check=True)
+    reference = json.loads(process.stdout.splitlines()[-1])
+    metadata = json.loads(result.metadata.read_text())
+    assert result.energy_ev == pytest.approx(reference["total"], abs=1e-7)
+    assert metadata["dftd4_energy_ev"] == pytest.approx(reference["correction"], abs=1e-9)
 
 
 def test_pyscf_cli(tmp_path, fake_pyscf, capsys):

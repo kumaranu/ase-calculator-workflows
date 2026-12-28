@@ -64,6 +64,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--uma-task", choices=("omol", "omat", "oc20", "oc22", "oc25", "odac", "omc"),
                         help="UMA task matching the application and checkpoint")
     parser.add_argument("--uma-device", choices=("cpu", "cuda"), help="UMA inference device (default: cpu)")
+    parser.add_argument("--dftd4-python", help="Python interpreter with ASE and dftd4; enables DFT-D4 correction")
     args = parser.parse_args(argv)
     try:
         pseudos = args.espresso_pseudopotential
@@ -105,6 +106,7 @@ def main(argv: list[str] | None = None) -> int:
             chgnet_device=args.chgnet_device,
             openmm_system_path=args.openmm_system_path, openmm_platform=args.openmm_platform,
             uma_model_path=args.uma_model_path, uma_task=args.uma_task, uma_device=args.uma_device,
+            dftd4_python=args.dftd4_python,
         )
         result = run_single_point(read_geometry(args.geometry), args.output, config)
     except (ValueError, OSError, RuntimeError, CalculatorError, CalledProcessError) as exc:
