@@ -15,7 +15,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run a single-point calculation.")
     parser.add_argument("--geometry", required=True, help="Single geometry in an ASE-supported format")
     parser.add_argument("--output", required=True, help="New output directory")
-    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "mattersim", "orb", "nequip", "deepmd", "aimnet2", "aceff", "molpro", "gromacs", "amber"))
+    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "mattersim", "orb", "nequip", "deepmd", "aimnet2", "aceff", "mlip", "molpro", "gromacs", "amber"))
     parser.add_argument("--executable", required=True, help="Engine executable, or Python interpreter for Python-based engines including AMBER")
     parser.add_argument("--method", required=True, help="Engine-specific method, e.g. B3LYP")
     parser.add_argument("--basis", required=True, help="Engine-specific basis, e.g. def2-SVP")
@@ -62,7 +62,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="OpenMM platform (default: CPU)")
     parser.add_argument("--gromacs-tpr-path", help="Path to a prepared GROMACS TPR topology")
     parser.add_argument("--amber-topology-path", help="Path to a prepared AMBER prmtop")
-    parser.add_argument("--uma-model-path", help="Path to a trusted local UMA checkpoint")
+    parser.add_argument("--uma-model-path", help="Path to a trusted local FAIR-Chem UMA or eSEN checkpoint")
     parser.add_argument("--uma-task", choices=("omol", "omat", "oc20", "oc22", "oc25", "odac", "omc"),
                         help="UMA task matching the application and checkpoint")
     parser.add_argument("--uma-device", choices=("cpu", "cuda"), help="UMA inference device (default: cpu)")
@@ -84,6 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--aimnet2-device", choices=("cpu", "cuda"), help="AIMNet2 inference device (default: cpu)")
     parser.add_argument("--aceff-model-path", help="Path to the official local AceFF-2.0 checkpoint")
     parser.add_argument("--aceff-device", choices=("cpu", "cuda"), help="AceFF inference device (default: cpu)")
+    parser.add_argument("--mlip-model-path", help="Path to a local InstaDeep MLIP ViSNet zip archive")
     args = parser.parse_args(argv)
     try:
         pseudos = args.espresso_pseudopotential
@@ -141,6 +142,7 @@ def main(argv: list[str] | None = None) -> int:
             deepmd_model_path=args.deepmd_model_path,
             aimnet2_model_path=args.aimnet2_model_path, aimnet2_device=args.aimnet2_device,
             aceff_model_path=args.aceff_model_path, aceff_device=args.aceff_device,
+            mlip_model_path=args.mlip_model_path,
         )
         result = run_single_point(read_geometry(args.geometry), args.output, config)
     except (ValueError, OSError, RuntimeError, CalculatorError, CalledProcessError) as exc:

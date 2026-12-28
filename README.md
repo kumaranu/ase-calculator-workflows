@@ -6,8 +6,8 @@ PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
 Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and Molpro.
 MACE-OFF23, TorchANI's ANI-2x, AIMNet2, and AceFF provide machine-learned molecular potentials;
 MACE-MP, CHGNet, MatGL/M3GNet, MatterSim, and ORB provide machine-learned materials potentials. FAIR-Chem
-UMA provides machine-learned potentials for molecules and materials. OpenMM,
-AMBER, and experimental GROMACS support evaluate user-parameterized molecular mechanics systems. NequIP and DeePMD-kit
+UMA and eSEN provide machine-learned potentials for molecules and materials. OpenMM,
+AMBER, and experimental GROMACS support evaluate user-parameterized molecular mechanics systems. NequIP, DeePMD-kit, and InstaDeep MLIP ViSNet
 run user-supplied machine-learned potentials. LAMMPS
 supports a classical Lennard-Jones model for single-element atomic clusters.
 An optional DFT-D4 dispersion correction is available for selected
@@ -41,8 +41,8 @@ Python interpreter with ASE and the chosen engine installed; for Psi4 this
 is not the Psi4 command-line executable. MACE-OFF and MACE-MP require a Python
 interpreter with ASE and `mace-torch` installed and a separate local model
 checkpoint. TorchANI requires an interpreter with ASE, PyTorch, and `torchani`.
-CHGNet requires an interpreter with `chgnet` and ASE installed. UMA requires
-`fairchem-core` and ASE, plus a local UMA checkpoint. MatGL requires an
+CHGNet requires an interpreter with `chgnet` and ASE installed. UMA and eSEN
+require `fairchem-core` and ASE, plus a local compatible checkpoint. MatGL requires an
 interpreter with MatGL and ASE, plus a local M3GNet potential. MatterSim requires
 Python 3.12 or 3.13 with MatterSim 1.2.5 and ASE, plus a local checkpoint. ORB
 requires Python 3.12 or later with `orb-models==0.7.0`, ASE, and a local
@@ -53,7 +53,9 @@ through 3.2.x, ASE, a compatible backend, and a local model. AIMNet2 requires
 Python 3.11 or later with `aimnet` 0.2.6 through 0.2.x and ASE, and an
 official local model.
 AceFF requires `acellera-tensornet==2.0.0`, ASE, and the official AceFF-2.0
-checkpoint in a separate Python environment. OpenMM
+checkpoint in a separate Python environment.
+InstaDeep MLIP requires Python 3.11 through 3.13, `mlip==0.2.6`, ASE,
+and a local MLIP ViSNet zip archive in a separate environment. OpenMM
 requires an interpreter with `openmm` and ASE installed, plus a serialized
 OpenMM System. AMBER requires an interpreter with AmberTools `sander`,
 ParmEd, and ASE, plus a prepared AMBER topology.
@@ -90,6 +92,7 @@ ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_OFF_MO
 ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_MP_MODEL=/path/to/mace-mp.model python -m pytest
 ASE_WORKFLOWS_CHGNET_PYTHON=/path/to/chgnet-env/bin/python python -m pytest
 ASE_WORKFLOWS_UMA_PYTHON=/path/to/uma-env/bin/python ASE_WORKFLOWS_UMA_MODEL=/path/to/uma.pt python -m pytest
+ASE_WORKFLOWS_ESEN_PYTHON=/path/to/fairchem-env/bin/python ASE_WORKFLOWS_ESEN_MODEL=/path/to/esen_sm_conserving_all.pt python -m pytest
 ASE_WORKFLOWS_MATGL_PYTHON=/path/to/matgl-env/bin/python ASE_WORKFLOWS_MATGL_MODEL=/path/to/matgl-model python -m pytest
 ASE_WORKFLOWS_MATTERSIM_PYTHON=/path/to/mattersim-env/bin/python ASE_WORKFLOWS_MATTERSIM_MODEL=/path/to/mattersim.pth python -m pytest
 ASE_WORKFLOWS_ORB_PYTHON=/path/to/orb-env/bin/python ASE_WORKFLOWS_ORB_MODEL=/path/to/orb-v3.ckpt python -m pytest
@@ -97,6 +100,7 @@ ASE_WORKFLOWS_NEQUIP_PYTHON=/path/to/nequip-env/bin/python ASE_WORKFLOWS_NEQUIP_
 ASE_WORKFLOWS_DEEPMD_PYTHON=/path/to/deepmd-env/bin/python ASE_WORKFLOWS_DEEPMD_MODEL=/path/to/water.pth python -m pytest
 ASE_WORKFLOWS_AIMNET2_PYTHON=/path/to/aimnet-env/bin/python ASE_WORKFLOWS_AIMNET2_MODEL=/path/to/aimnet2_wb97m_d3_0.pt python -m pytest
 ASE_WORKFLOWS_ACEFF_PYTHON=/path/to/aceff-env/bin/python ASE_WORKFLOWS_ACEFF_MODEL=/path/to/aceff_v2.0.ckpt python -m pytest
+ASE_WORKFLOWS_MLIP_PYTHON=/path/to/mlip-env/bin/python python -m pytest
 ASE_WORKFLOWS_DFTD4_PYTHON=/path/to/env-with-pyscf-and-dftd4/bin/python python -m pytest
 ASE_WORKFLOWS_OPENMM_PYTHON=/path/to/openmm-env/bin/python python -m pytest
 ASE_WORKFLOWS_TORCHANI_PYTHON=/path/to/torchani-env/bin/python python -m pytest
@@ -292,10 +296,20 @@ ase-single-point --geometry methane.xyz --output methane-aceff \
   --method AceFF-2.0 --basis none --charge 0 --multiplicity 1 \
   --aceff-model-path /path/to/aceff_v2.0.ckpt --nprocs 1
 
+ase-single-point --geometry water.xyz --output water-mlip \
+  --engine mlip --executable /path/to/mlip-env/bin/python \
+  --method ViSNet --basis none --charge 0 --multiplicity 1 \
+  --mlip-model-path /path/to/visnet.zip --nprocs 1
+
 ase-single-point --geometry water.xyz --output water-uma \
   --engine uma --executable /path/to/uma-env/bin/python \
   --method UMA --basis none --charge 0 --multiplicity 1 \
   --uma-model-path /path/to/uma.pt --uma-task omol --nprocs 1
+
+ase-single-point --geometry water.xyz --output water-esen \
+  --engine uma --executable /path/to/fairchem-env/bin/python \
+  --method eSEN --basis none --charge 0 --multiplicity 1 \
+  --uma-model-path /path/to/esen_sm_conserving_all.pt --uma-task omol --nprocs 1
 
 ase-single-point --geometry prepared.pdb --output openmm-energy \
   --engine openmm --executable /path/to/openmm-env/bin/python \
@@ -594,6 +608,28 @@ selects CUDA and `--nprocs` sets PyTorch and BLAS/OpenMP thread counts. CPU
 testing used TensorNet 2.0.0 and PyTorch 2.8.0; CUDA has not been tested.
 Only energy is exposed, not forces or optimization.
 
+InstaDeep [MLIP](https://github.com/instadeepai/mlip) runs a user-supplied
+ViSNet archive, not a PyTorch ViSNet model or the other MLIP architectures.
+Install `mlip==0.2.6` in a separate Python 3.11-3.13 environment. The tested
+CPU dependency combination is `jax==0.8.3` and `flax==0.12.2`; newer
+dependency combinations may be incompatible. Supply a trusted local archive
+using `--mlip-model-path`; no weights are downloaded. The caller must select a
+ViSNet archive with energies in eV, lengths in Angstrom, and suitable training
+data, elements, and energy reference for the system. MLIP checks model element
+compatibility, but the workflow cannot verify the archive's architecture,
+units, or scientific suitability. Check the model's license and your rights:
+the [InstaDeep pretrained models](https://huggingface.co/InstaDeepAI/mlip_models_organics_v2)
+have non-commercial restrictions distinct from the library's code license.
+
+Use `--method ViSNet --basis none --charge 0 --multiplicity 1`. Only neutral
+singlet, nonperiodic, unconstrained structures with an even electron count
+are accepted; charge and multiplicity are passed to MLIP, but whether they
+affect predictions depends on the model. Other input metadata, initial charges,
+magnetic moments, tags, and velocities are ignored. CPU is enforced;
+`--nprocs` sets BLAS/OpenMP thread variables but does not guarantee a limit
+on JAX threads. Only energy is exposed. A randomly initialized model was used
+to test the interface; pretrained model predictions have not been validated.
+
 AIMNet2 is a molecular machine-learned potential, not an electronic-structure
 calculation. Install `aimnet[ase]>=0.2.6,<0.3` in a separate Python 3.11+
 environment and supply a local official AIMNet2 wB97M-D3 ensemble member 0–3
@@ -795,6 +831,20 @@ are ignored. CPU is the default; `--uma-device cuda` selects CUDA and
 The `omol` training data are nonperiodic; periodic predictions require
 particular care. Predictions can be unreliable outside the model's training
 domain. Only energy is exposed, not forces, stress, or optimization.
+
+FAIR-Chem eSEN uses the same worker as UMA. Supply a trusted local molecular
+eSEN checkpoint, such as `esen_sm_conserving_all.pt` from
+[OMol25](https://huggingface.co/facebook/OMol25), with `--uma-model-path`;
+the official weights are gated and have their own license. Use `--engine uma
+--method eSEN --basis none --uma-task omol --charge 0 --multiplicity 1`.
+This initial integration accepts only neutral singlet, nonperiodic,
+unconstrained geometries with an even electron count. It passes charge and
+spin to FAIR-Chem but does not establish whether the model uses them.
+The loader does not verify checkpoint architecture, training domain, or
+energy reference; select the appropriate model and independently validate
+predictions. The eSEN checkpoint has not been tested here; an optional real
+comparison can be enabled using the `ASE_WORKFLOWS_ESEN_*` variables above.
+All UMA worker, device, and metadata conventions apply.
 
 OpenMM evaluates a pre-parameterized molecular mechanics System, not a
 quantum-chemistry calculation. Install `openmm` and ASE in the Python
@@ -1138,6 +1188,9 @@ checksum of the System XML bytes used. The System XML is not copied.
 UMA writes `geometry.json`, `uma-input.json`, `uma-result.json`, and
 `uma-worker.log`; metadata records the FAIR-Chem version and checkpoint
 SHA-256. The checkpoint is not copied.
+MLIP writes `geometry.xyz`, `mlip-input.json`, `mlip-result.json`, and
+`mlip-worker.log`; metadata records the MLIP version and archive SHA-256.
+The archive is not copied.
 MatGL writes `geometry.json`, `matgl-input.json`, `matgl-result.json`, and
 `matgl-worker.log`. The result records SHA-256 checksums for all three model
 files; metadata records the MatGL version and a combined fingerprint, computed
@@ -1270,6 +1323,10 @@ For UMA, set `engine="uma"`, `method="UMA"`, `basis="none"`,
 `uma_model_path` to a trusted checkpoint, and `uma_task` to the desired task.
 Optionally set `uma_device` to `"cpu"` or `"cuda"`.
 
+For molecular eSEN, use the same `engine="uma"` configuration with
+`method="eSEN"` and `uma_task="omol"`; supply the eSEN checkpoint as
+`uma_model_path`.
+
 For MatGL, set `engine="matgl"`, `method="M3GNet"`, `basis="none"`, and
 `matgl_model_dir` to a trusted local potential directory. Optionally set
 `matgl_device` to `"cpu"` or `"cuda"`.
@@ -1298,6 +1355,9 @@ and `aimnet2_model_path` to an official model file. Optionally set
 For AceFF, set `engine="aceff"`, `method="AceFF-2.0"`, `basis="none"`,
 and `aceff_model_path` to the official checkpoint. Optionally set
 `aceff_device` to `"cpu"` or `"cuda"`.
+
+For MLIP, set `engine="mlip"`, `method="ViSNet"`, `basis="none"`, and
+`mlip_model_path` to the local ViSNet archive.
 
 To apply DFT-D4 to a supported base calculation, set `dftd4_python` to the
 interpreter containing ASE and dftd4.
