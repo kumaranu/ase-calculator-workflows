@@ -802,6 +802,135 @@ if mode != "missing-termination":
 
 
 @pytest.fixture
+def fake_molpro(tmp_path):
+    path = tmp_path / "fake molpro"
+    script = """\
+import json
+import os
+from pathlib import Path
+import re
+import sys
+from ase.io import read
+
+mode = os.environ.get("FAKE_MOLPRO_MODE", "")
+Path("arguments.json").write_text(json.dumps({
+    "args": sys.argv[1:],
+    "threads": [os.environ.get(name) for name in
+                ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
+    "options": os.environ.get("MOLPRO_OPTIONS"),
+}))
+if mode == "failure":
+    sys.exit(7)
+if mode == "missing-output":
+    sys.exit(0)
+text = Path("calculation.inp").read_text()
+charge = int(re.search(r"charge=(-?\\d+)", text).group(1))
+electrons = (int(read("geometry.xyz").numbers.sum()) - charge) // 2
+if mode == "wrong-electrons":
+    electrons += 1
+lines = [
+    " Version 2012.1 linked May 6 2015",
+    "1PROGRAM * RHF-SCF (CLOSED SHELL)",
+    f" NUMBER OF ELECTRONS: {electrons}+ {electrons}- SPACE SYMMETRY=1",
+    " CONVERGENCE THRESHOLDS: 1.00E-05 (Density) 1.00E-07 (Energy)",
+    " ITERATION DDIFF GRAD ENERGY",
+    " 1 0.000D+00 0.000D+00 -1.10000000",
+    " 2 0.300D-02 0.200D-03 -1.11675930",
+]
+density = "0.200D-04" if mode == "unconverged" else "0.200D-06"
+last = "-1.0" if mode == "wrong-energy" else "-1.11675930"
+lines.append(f" 3 {density} 0.100D-06 {last}")
+lines.extend(["", " Final occupancy: 1", "", " !RHF STATE 1.1 Energy -1.11675930000"])
+if mode == "nan":
+    lines[-1] = " !RHF STATE 1.1 Energy nan"
+if mode == "duplicate":
+    lines.append(" !RHF STATE 1.1 Energy -1.11675930000")
+if mode != "missing-termination":
+    lines.append(" Variable memory released")
+if mode == "missing-version":
+    lines.pop(0)
+Path("calculation.out").write_text("\\n".join(lines) + "\\n")
+"""
+    path.write_text(f"#!{sys.executable}\n" + script)
+    path.chmod(0o755)
+    return str(path)
+
+
+def molpro_config(program, **overrides):
+    values = dict(method="HF", basis="STO-3G", nprocs=1)
+    values.update(overrides)
+    return config("molpro", program, **values)
+
+
+def test_molpro_single_point(tmp_path, water, fake_molpro, monkeypatch):
+    water.positions += [1.5, -2, 3]
+    original = water.copy()
+    monkeypatch.setenv("MOLPRO_OPTIONS", "--geometry")
+    result = run_single_point(water, tmp_path / "run with spaces",
+                              molpro_config(fake_molpro, charge=2))
+    inp = (result.output_dir / "calculation.inp").read_text()
+    assert "symmetry,nosym" in inp and "orient,noorient" in inp
+    assert "geometry=geometry.xyz" in inp and "basis=STO-3G" in inp
+    assert "{rhf;wf,charge=2,spin=0,sym=1}" in inp
+    assert read(result.output_dir / "geometry.xyz").positions == pytest.approx(original.positions)
+    args = json.loads((result.output_dir / "arguments.json").read_text())
+    assert args["args"] == ["-n", "1", "-d", ".", "-W", ".", "-I", ".",
+                            "--nouse-logfile", "--no-xml-output", "calculation.inp"]
+    assert args["threads"] == ["1"] * 3 and args["options"] is None
+    assert result.energy_ev == pytest.approx(-1.1167593 * Hartree)
+    assert json.loads(result.metadata.read_text())["molpro_version"] == "2012.1"
+    assert water.positions == pytest.approx(original.positions) and water.calc is None
+
+
+@pytest.mark.parametrize("mode,message", [
+    ("failure", "failed"), ("missing-output", "did not produce output"),
+    ("unconverged", "converged"), ("wrong-energy", "converged"),
+    ("wrong-electrons", "electron count"), ("nan", "invalid SCF data"),
+    ("duplicate", "completed RHF"), ("missing-termination", "completed RHF"),
+    ("missing-version", "version"),
+])
+def test_molpro_failures(tmp_path, molecule, fake_molpro, monkeypatch, mode, message):
+    monkeypatch.setenv("FAKE_MOLPRO_MODE", mode)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match=message):
+        run_single_point(molecule, output, molpro_config(fake_molpro))
+    assert not (output / "metadata.json").exists()
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "B3LYP"}, {"basis": "unknown"}, {"nprocs": 2},
+    {"multiplicity": 3}, {"charge": 2},
+])
+def test_molpro_invalid_settings(tmp_path, molecule, fake_molpro, overrides):
+    with pytest.raises(ValueError):
+        run_single_point(molecule, tmp_path / "run", molpro_config(fake_molpro, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+def test_molpro_cli(tmp_path, molecule, fake_molpro, capsys):
+    xyz = tmp_path / "h2.xyz"
+    write(xyz, molecule)
+    assert main(["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+                 "--engine", "molpro", "--executable", fake_molpro, "--method", "HF",
+                 "--basis", "STO-3G", "--charge", "0", "--multiplicity", "1"]) == 0
+    assert "Energy:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("symbols,positions,charge,expected", [
+    ("H2", [[0, 0, 0], [0, 0, 0.74]], 0, -1.1167593),
+    ("OH2", [[0, 0, 0], [0, 0.76, 0.59], [0, -0.76, 0.59]], 0, -74.9636308),
+])
+def test_installed_molpro(tmp_path, symbols, positions, charge, expected):
+    program = os.environ.get("ASE_WORKFLOWS_MOLPRO_EXECUTABLE")
+    if not program:
+        pytest.skip("Set ASE_WORKFLOWS_MOLPRO_EXECUTABLE to a licensed Molpro executable")
+    result = run_single_point(Atoms(symbols, positions=positions), tmp_path / "run",
+                              molpro_config(program, charge=charge))
+    assert result.energy_ev / Hartree == pytest.approx(expected, abs=1e-4)
+    assert json.loads(result.metadata.read_text())["molpro_version"]
+
+
+@pytest.fixture
 def fake_genbas(tmp_path):
     path = tmp_path / "GENBAS source"
     path.write_text("test basis library\n")

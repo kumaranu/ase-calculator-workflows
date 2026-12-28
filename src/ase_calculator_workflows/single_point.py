@@ -164,8 +164,8 @@ def _siesta_valence_electrons(atoms: Atoms, pseudos: dict[str, str]) -> int:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip", "deepmd", "aimnet2"):
-        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, mopac, openmolcas, dalton, cfour, siesta, mace_off, torchani, mace_mp, chgnet, openmm, uma, matgl, nequip, deepmd, or aimnet2.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip", "deepmd", "aimnet2", "molpro"):
+        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, mopac, openmolcas, dalton, cfour, siesta, mace_off, torchani, mace_mp, chgnet, openmm, uma, matgl, nequip, deepmd, aimnet2, or molpro.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -366,6 +366,17 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
         _siesta_valence_electrons(atoms, config.siesta_pseudopotentials)
     elif any(value is not None for value in siesta_options):
         raise ValueError("SIESTA-specific options can only be used with the SIESTA engine.")
+    if config.engine == "molpro":
+        if config.method.upper() != "HF":
+            raise ValueError("Molpro currently supports only HF.")
+        if config.basis.lower() not in ("sto-3g", "3-21g", "6-31g", "cc-pvdz", "cc-pvtz"):
+            raise ValueError("Molpro basis must be STO-3G, 3-21G, 6-31G, cc-pVDZ, or cc-pVTZ.")
+        if config.nprocs != 1 or config.multiplicity != 1:
+            raise ValueError("Molpro currently supports only singlets with nprocs=1.")
+        if int(atoms.numbers.sum()) - config.charge <= 0:
+            raise ValueError("Molpro requires a positive electron count.")
+        if np.any(atoms.numbers > 18):
+            raise ValueError("Molpro currently supports only elements H through Ar.")
     if config.engine == "cfour":
         if config.method.upper() not in ("HF", "MP2", "CCSD", "CCSD(T)"):
             raise ValueError("CFOUR method must be HF, MP2, CCSD, or CCSD(T).")
@@ -875,6 +886,85 @@ def _run_siesta(atoms: Atoms, output: Path, config: SinglePointConfig, executabl
     if len(versions) != 1:
         raise RuntimeError(f"SIESTA did not report one version; inspect {log_path}")
     return energy, versions[0]
+
+
+def _parse_molpro_output(text: str, electrons: int, log_path: Path) -> tuple[float, str]:
+    versions = re.findall(r"(?m)^[ \t]*Version[ \t]+([\d.]+)[ \t]+linked\b", text)
+    headers = list(re.finditer(r"(?m)^1?PROGRAM[ \t]+\*[ \t]+RHF-SCF \(CLOSED SHELL\)", text))
+    energies = list(re.finditer(r"(?m)^[ \t]*!RHF STATE 1\.1 Energy[ \t]+(\S+)[ \t]*$", text))
+    counts = re.findall(r"(?m)^[ \t]*NUMBER OF ELECTRONS:[ \t]*(\d+)\+[ \t]*(\d+)-", text)
+    if len(versions) != 1:
+        raise RuntimeError(f"Molpro did not report one version; inspect {log_path}")
+    if len(counts) != 1 or tuple(map(int, counts[0])) != (electrons // 2, electrons // 2):
+        raise RuntimeError(f"Molpro reported an unexpected electron count or spin; inspect {log_path}")
+    if (len(headers) != 1 or len(energies) != 1 or headers[0].end() >= energies[0].start()
+            or not re.search(r"(?m)^[ \t]*Variable memory released[ \t]*$", text[energies[0].end():])
+            or re.search(r"(?im)^[ \t]*(?:NO CONVERGENCE|NOT CONVERGED|SCF FAILED|ERROR EXIT)\b", text)):
+        raise RuntimeError(f"Molpro did not report one completed RHF calculation; inspect {log_path}")
+    block = text[headers[0].end():energies[0].start()]
+    thresholds = re.findall(
+        r"(?m)^[ \t]*CONVERGENCE THRESHOLDS:[ \t]*(\S+)[ \t]+\(Density\)[ \t]+(\S+)[ \t]+\(Energy\)", block,
+    )
+    tables = re.split(r"(?m)^[ \t]*ITERATION[ \t]+DDIFF[ \t]+GRAD[ \t]+ENERGY\b[^\n]*\n", block)
+    if len(thresholds) != 1 or len(tables) != 2 or not re.search(r"(?m)^[ \t]*Final occupancy:", tables[-1]):
+        raise RuntimeError(f"Molpro did not report SCF convergence data; inspect {log_path}")
+    rows = []
+    for line in tables[-1].splitlines():
+        if not line.strip():
+            if rows:
+                break
+            continue
+        fields = line.split()
+        if len(fields) < 4 or not fields[0].isdigit():
+            break
+        rows.append(fields[:4])
+    def number(value: str) -> float:
+        return float(value.replace("D", "E").replace("d", "e"))
+
+    try:
+        density_limit, energy_limit = map(number, thresholds[0])
+        parsed_rows = [(int(row[0]), number(row[1]), number(row[2]), number(row[3])) for row in rows]
+        energy = number(energies[0].group(1))
+    except ValueError as exc:
+        raise RuntimeError(f"Molpro reported invalid SCF data; inspect {log_path}") from exc
+    if (len(parsed_rows) < 2 or [row[0] for row in parsed_rows] != list(range(1, len(parsed_rows) + 1))
+            or not all(math.isfinite(value) for row in parsed_rows for value in row[1:])
+            or not all(math.isfinite(value) and value > 0 for value in (density_limit, energy_limit))
+            or not math.isfinite(energy)):
+        raise RuntimeError(f"Molpro reported invalid SCF data; inspect {log_path}")
+    last, previous = parsed_rows[-1], parsed_rows[-2]
+    if (last[1] < 0 or last[1] > density_limit * 1.01
+            or abs(last[3] - previous[3]) > energy_limit * 1.01 + 1e-8
+            or abs(last[3] - energy) > 1e-7):
+        raise RuntimeError(f"Molpro did not report a converged SCF energy; inspect {log_path}")
+    return energy * Hartree, versions[0]
+
+
+def _run_molpro(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
+    write(output / "geometry.xyz", atoms, format="xyz", fmt="% .17g")
+    (output / "calculation.inp").write_text(
+        "symmetry,nosym\norient,noorient\ngeometry=geometry.xyz\n"
+        f"basis={config.basis}\n{{rhf;wf,charge={config.charge},spin=0,sym=1}}\n"
+    )
+    log_path = output / "molpro-launcher.log"
+    result_path = output / "calculation.out"
+    env = os.environ.copy()
+    env.pop("MOLPRO_OPTIONS", None)
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        env[name] = "1"
+    with log_path.open("w") as log:
+        try:
+            subprocess.run(
+                [str(executable), "-n", "1", "-d", ".", "-W", ".", "-I", ".",
+                 "--nouse-logfile", "--no-xml-output", "calculation.inp"],
+                cwd=output, env=env, stdout=log, stderr=subprocess.STDOUT, check=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"Molpro failed; inspect {log_path}") from exc
+    if not result_path.is_file():
+        raise RuntimeError(f"Molpro did not produce output; inspect {log_path}")
+    return _parse_molpro_output(result_path.read_text(errors="replace"),
+                                int(atoms.numbers.sum()) - config.charge, result_path)
 
 
 def _parse_cfour_output(text: str, method: str, log_path: Path) -> tuple[float, str]:
@@ -1966,9 +2056,13 @@ def run_single_point(
     openmolcas_version = None
     dalton_version = None
     cfour_version = None
+    molpro_version = None
     siesta_version = None
     vasp_result = None
-    if config.engine == "siesta":
+    if config.engine == "molpro":
+        energy, molpro_version = _run_molpro(work, output, config, executable)
+        log = output / "calculation.out"
+    elif config.engine == "siesta":
         energy, siesta_version = _run_siesta(work, output, config, executable)
         log = output / "siesta.log"
     elif config.engine == "cfour":
@@ -2078,7 +2172,7 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip", "deepmd", "aimnet2", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta"):
+    if config.engine not in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip", "deepmd", "aimnet2", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "molpro"):
         if config.dftd4_python is not None:
             write(output / "geometry.xyz", atoms, format="xyz", fmt="% .17g")
         else:
@@ -2152,6 +2246,8 @@ def run_single_point(
         metadata_data["dalton_version"] = dalton_version
     if cfour_version is not None:
         metadata_data["cfour_version"] = cfour_version
+    if molpro_version is not None:
+        metadata_data["molpro_version"] = molpro_version
     if siesta_version is not None:
         metadata_data["siesta_version"] = siesta_version
     if vasp_result is not None:
