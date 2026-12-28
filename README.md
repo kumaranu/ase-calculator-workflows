@@ -6,8 +6,8 @@ PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
 Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and Molpro.
 MACE-OFF23, TorchANI's ANI-2x, and AIMNet2 provide machine-learned molecular potentials;
 MACE-MP, CHGNet, and MatGL/M3GNet provide machine-learned materials potentials. FAIR-Chem
-UMA provides machine-learned potentials for molecules and materials. OpenMM
-evaluates user-parameterized molecular mechanics systems. NequIP and DeePMD-kit
+UMA provides machine-learned potentials for molecules and materials. OpenMM and
+experimental GROMACS support evaluate user-parameterized molecular mechanics systems. NequIP and DeePMD-kit
 run user-supplied machine-learned potentials. LAMMPS
 supports a classical Lennard-Jones model for single-element atomic clusters.
 An optional DFT-D4 dispersion correction is available for selected
@@ -35,7 +35,7 @@ python -m pytest
 Install and configure the desired engine separately, including any required
 licenses, environment variables, runtime libraries, and scratch space. No
 engine is included. Gaussian, ORCA, NWChem, xTB, CP2K, VASP, Quantum ESPRESSO,
-DFTB+, Q-Chem, and LAMMPS require their executable path or name on PATH. GFN-xTB calculations require xTB with `--json`; GFN0-xTB may require its
+DFTB+, Q-Chem, LAMMPS, and GROMACS require their executable path or name on PATH. GFN-xTB calculations require xTB with `--json`; GFN0-xTB may require its
 parameter directory in `XTBPATH`. For Psi4, PySCF, or GPAW, supply the path to a
 Python interpreter with ASE and the chosen engine installed; for Psi4 this
 is not the Psi4 command-line executable. MACE-OFF and MACE-MP require a Python
@@ -92,6 +92,7 @@ ASE_WORKFLOWS_DFTD4_PYTHON=/path/to/env-with-pyscf-and-dftd4/bin/python python -
 ASE_WORKFLOWS_OPENMM_PYTHON=/path/to/openmm-env/bin/python python -m pytest
 ASE_WORKFLOWS_TORCHANI_PYTHON=/path/to/torchani-env/bin/python python -m pytest
 ASE_WORKFLOWS_LAMMPS_EXECUTABLE=/path/to/lmp python -m pytest
+ASE_WORKFLOWS_GROMACS_EXECUTABLE=/path/to/gmx python -m pytest
 ```
 
 For the Quantum ESPRESSO integration tests, the UPF directory must contain
@@ -741,6 +742,35 @@ No dynamics, minimization, forces, or stress are exposed. Validate the
 parameterized System and results independently. The CPU and Reference
 platforms were tested with OpenMM 8.2.
 
+GROMACS support is **experimental** and evaluates a prepared molecular
+mechanics system rather than generating a force field or running dynamics.
+Prepare a trusted `.tpr` separately with `gmx grompp`, and provide it alongside
+the corresponding ASE geometry, for example:
+
+```bash
+ase-single-point --geometry prepared.extxyz --output gromacs-energy \
+  --engine gromacs --executable /path/to/gmx \
+  --method GROMACS --basis none --charge 0 --multiplicity 1 \
+  --gromacs-tpr-path system.tpr --nprocs 1
+```
+
+The geometry must have the **same atoms in the same order** as the TPR. The
+workflow checks particle count but cannot verify identity, order, bonds,
+force-field assignments, or parameters. Charge and multiplicity are
+placeholders: the TPR supplies charges and force-field settings. Only fully
+periodic `xyz` TPRs and geometries with finite reduced triclinic cells are
+supported; the geometry's cell and positions are used in a one-frame rerun.
+ASE constraints, virtual sites, position restraints, pulling, free-energy
+settings, and active applied-force modules are unsupported. TPR constraints
+are not applied to the supplied positions. Other restraints, external inputs,
+time-dependent settings, and force-field choices have not been comprehensively
+validated: use a suitable self-contained TPR and check results independently.
+The workflow writes coordinates in G96 format at nine decimal places in nm;
+GROMACS may use mixed precision. Energies are converted from kJ/mol to eV.
+`--nprocs` sets OpenMP threads for one rank. Output includes a copy of the TPR,
+the geometry, frame, logs, energy data, and metadata with the TPR SHA-256 and
+GROMACS version. The real-engine test has been run with GROMACS 2025.4.
+
 TorchANI provides the pretrained [ANI-2x](https://aiqm.github.io/torchani/)
 ensemble, a short-range machine-learned potential, not a quantum-chemistry
 calculation. Install TorchANI, PyTorch, and ASE in the Python environment
@@ -1097,6 +1127,9 @@ Optionally set `chgnet_device` to `"cpu"` or `"cuda"`.
 For OpenMM, set `engine="openmm"`, `method="OpenMM"`, `basis="none"`, and
 `openmm_system_path` to a serialized System XML. Optionally select
 `openmm_platform`.
+
+For GROMACS, set `engine="gromacs"`, `method="GROMACS"`, `basis="none"`,
+and `gromacs_tpr_path` to a prepared TPR; see the experimental limitations above.
 
 For UMA, set `engine="uma"`, `method="UMA"`, `basis="none"`,
 `uma_model_path` to a trusted checkpoint, and `uma_task` to the desired task.

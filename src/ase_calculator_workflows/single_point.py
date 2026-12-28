@@ -27,6 +27,8 @@ from ase.io import read, write
 from ase.io.aims import write_control
 from ase.units import Bohr, Hartree, Rydberg, kcal, mol
 
+from ._gromacs import run_gromacs
+
 
 _XTB_METHODS = {"gfn0-xtb": 0, "gfn1-xtb": 1, "gfn2-xtb": 2}
 _GAMESS_BASES = {
@@ -92,6 +94,7 @@ class SinglePointConfig:
     deepmd_model_path: str | None = None
     aimnet2_model_path: str | None = None
     aimnet2_device: str | None = None
+    gromacs_tpr_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -164,8 +167,8 @@ def _siesta_valence_electrons(atoms: Atoms, pseudos: dict[str, str]) -> int:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip", "deepmd", "aimnet2", "molpro"):
-        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, mopac, openmolcas, dalton, cfour, siesta, mace_off, torchani, mace_mp, chgnet, openmm, uma, matgl, nequip, deepmd, aimnet2, or molpro.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip", "deepmd", "aimnet2", "molpro", "gromacs"):
+        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, mopac, openmolcas, dalton, cfour, siesta, mace_off, torchani, mace_mp, chgnet, openmm, uma, matgl, nequip, deepmd, aimnet2, molpro, or gromacs.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -312,6 +315,21 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             raise ValueError("OpenMM requires a readable System XML file.") from exc
     elif config.openmm_system_path is not None or config.openmm_platform is not None:
         raise ValueError("OpenMM-specific options can only be used with the OpenMM engine.")
+    if config.engine == "gromacs":
+        if config.method.upper() != "GROMACS" or config.basis.lower() != "none":
+            raise ValueError("GROMACS requires method GROMACS and basis none.")
+        if config.charge != 0 or config.multiplicity != 1:
+            raise ValueError("GROMACS requires charge 0 and multiplicity 1 as placeholders.")
+        if not isinstance(config.gromacs_tpr_path, str) or not Path(config.gromacs_tpr_path).is_file():
+            raise ValueError("GROMACS requires a prepared TPR file.")
+        try:
+            with Path(config.gromacs_tpr_path).open("rb") as tpr:
+                if not tpr.read(1):
+                    raise ValueError("GROMACS requires a nonempty TPR file.")
+        except OSError as exc:
+            raise ValueError("GROMACS requires a readable TPR file.") from exc
+    elif config.gromacs_tpr_path is not None:
+        raise ValueError("GROMACS-specific options can only be used with the GROMACS engine.")
     if config.engine == "chgnet":
         if config.method.upper() != "CHGNET" or config.basis.lower() != "none":
             raise ValueError("CHGNet requires method CHGNet and basis none.")
@@ -625,10 +643,10 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
         raise ValueError("LAMMPS-specific options can only be used with the LAMMPS engine.")
     if len(atoms) == 0 or np.any(atoms.numbers <= 0):
         raise ValueError("A geometry with real atoms is required.")
-    if config.engine in ("mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip", "deepmd") and atoms.constraints:
-        name = {"mace_mp": "MACE-MP", "chgnet": "CHGNet", "openmm": "OpenMM", "uma": "UMA", "matgl": "MatGL", "nequip": "NequIP", "deepmd": "DeePMD-kit"}[config.engine]
+    if config.engine in ("mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip", "deepmd", "gromacs") and atoms.constraints:
+        name = {"mace_mp": "MACE-MP", "chgnet": "CHGNet", "openmm": "OpenMM", "uma": "UMA", "matgl": "MatGL", "nequip": "NequIP", "deepmd": "DeePMD-kit", "gromacs": "GROMACS"}[config.engine]
         raise ValueError(f"{name} requires unconstrained geometries.")
-    if config.engine not in ("mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip", "deepmd") and (atoms.constraints or atoms.pbc.any()):
+    if config.engine not in ("mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip", "deepmd", "gromacs") and (atoms.constraints or atoms.pbc.any()):
         raise ValueError("Only non-periodic, unconstrained geometries are supported.")
     if not np.isfinite(atoms.positions).all():
         raise ValueError("Atomic coordinates must be finite.")
@@ -691,6 +709,16 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             and abs(cell[2, 1]) <= cell[1, 1] / 2
         ):
             raise ValueError("OpenMM requires reduced triclinic cell vectors.")
+    if config.engine == "gromacs":
+        cell = np.asarray(atoms.cell)
+        if not atoms.pbc.all() or not np.isfinite(cell).all() or not (
+            cell[0, 0] > 0 and cell[1, 1] > 0 and cell[2, 2] > 0
+            and cell[0, 1] == 0 and cell[0, 2] == 0 and cell[1, 2] == 0
+            and abs(cell[1, 0]) <= cell[0, 0] / 2
+            and abs(cell[2, 0]) <= cell[0, 0] / 2
+            and abs(cell[2, 1]) <= cell[1, 1] / 2
+        ):
+            raise ValueError("GROMACS requires fully periodic, finite, reduced triclinic cell vectors.")
     if config.engine == "lammps":
         if len(set(atoms.get_chemical_symbols())) != 1:
             raise ValueError("LAMMPS Lennard-Jones requires a single element.")
@@ -735,7 +763,7 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             cell = np.ptp(atoms.positions, axis=0) + 2 * float(vacuum)
         if not np.isfinite(cell).all():
             raise ValueError(f"{config.engine.upper()} cell dimensions must be finite.")
-    if (config.engine not in ("lammps", "mace_mp", "chgnet", "openmm", "matgl", "nequip", "deepmd")
+    if (config.engine not in ("lammps", "mace_mp", "chgnet", "openmm", "matgl", "nequip", "deepmd", "gromacs")
             and (config.engine != "uma" or config.uma_task == "omol")
             and not (config.engine == "xtb" and config.method.lower() == "gfn-ff")):
         electrons = int(atoms.numbers.sum()) - config.charge
@@ -817,6 +845,8 @@ def _settings(config: SinglePointConfig) -> dict:
     if config.engine != "aimnet2":
         del settings["aimnet2_model_path"]
         del settings["aimnet2_device"]
+    if config.engine != "gromacs":
+        del settings["gromacs_tpr_path"]
     if config.dftd4_python is None:
         del settings["dftd4_python"]
     return settings
@@ -2089,7 +2119,13 @@ def run_single_point(
     molpro_version = None
     siesta_version = None
     vasp_result = None
-    if config.engine == "molpro":
+    gromacs_result = None
+    if config.engine == "gromacs":
+        assert config.gromacs_tpr_path is not None
+        gromacs_result = run_gromacs(work, output, executable, config.gromacs_tpr_path, config.nprocs)
+        energy = gromacs_result[0]
+        log = output / "gromacs-mdrun.log"
+    elif config.engine == "molpro":
         energy, molpro_version = _run_molpro(work, output, config, executable)
         log = output / "calculation.out"
     elif config.engine == "siesta":
@@ -2202,7 +2238,7 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip", "deepmd", "aimnet2", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "molpro"):
+    if config.engine not in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip", "deepmd", "aimnet2", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "molpro", "gromacs"):
         if config.dftd4_python is not None:
             write(output / "geometry.xyz", atoms, format="xyz", fmt="% .17g")
         else:
@@ -2278,6 +2314,9 @@ def run_single_point(
         metadata_data["cfour_version"] = cfour_version
     if molpro_version is not None:
         metadata_data["molpro_version"] = molpro_version
+    if gromacs_result is not None:
+        metadata_data["gromacs_version"] = gromacs_result[1]
+        metadata_data["gromacs_tpr_sha256"] = gromacs_result[2]
     if siesta_version is not None:
         metadata_data["siesta_version"] = siesta_version
     if vasp_result is not None:
