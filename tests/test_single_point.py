@@ -1,11 +1,13 @@
 import json
 import hashlib
+import importlib
 import math
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import types
 
 import ase
 from ase import Atoms
@@ -5136,6 +5138,159 @@ def test_lammps_invalid_geometries_are_rejected(tmp_path, fake_lammps, atoms, ov
     with pytest.raises(ValueError, match=message):
         run_single_point(atoms, tmp_path / "run", lammps_config(fake_lammps, **overrides))
     assert not (tmp_path / "run").exists()
+
+
+def aimnet2_config(program, model, **overrides):
+    values = dict(method="AIMNet2", basis="none", aimnet2_model_path=str(model))
+    values.update(overrides)
+    return config("aimnet2", program, **values)
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "HF"}, {"basis": "STO-3G"}, {"multiplicity": 3},
+    {"aimnet2_device": "gpu"}, {"aimnet2_model_path": "missing.pt"},
+])
+def test_aimnet2_invalid_settings(tmp_path, overrides):
+    model = tmp_path / "model.pt"
+    model.write_text("model")
+    with pytest.raises(ValueError):
+        run_single_point(Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.9]]),
+                         tmp_path / "run", aimnet2_config(sys.executable, model, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+def test_aimnet2_invalid_geometry_and_other_engine(tmp_path):
+    model = tmp_path / "model.pt"
+    model.write_text("model")
+    output = tmp_path / "run"
+    cfg = aimnet2_config(sys.executable, model)
+    for atoms in (Atoms("Na2"), Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.79]]),
+                  Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.9]], pbc=True)):
+        with pytest.raises(ValueError):
+            run_single_point(atoms, output, cfg)
+    with pytest.raises(ValueError, match="AIMNet2-specific"):
+        run_single_point(Atoms("H2"), output, config("pyscf", sys.executable, aimnet2_device="cpu"))
+    assert not output.exists()
+
+
+def test_aimnet2_worker_and_failures(tmp_path, monkeypatch):
+    from ase.calculators.calculator import Calculator, all_changes
+
+    calls = {}
+
+    class Base:
+        def __init__(self, path, device):
+            calls.update(path=path, device=device)
+
+    class CalculatorStub(Calculator):
+        implemented_properties = ["energy"]
+
+        def __init__(self, base, charge, mult):
+            super().__init__()
+            calls.update(charge=charge, mult=mult)
+
+        def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+            super().calculate(atoms, properties, system_changes)
+            calls.update(positions=atoms.positions.copy(), info=atoms.info.copy())
+            if calls.get("mutate"):
+                Path(calls["path"]).write_text("changed")
+            self.results["energy"] = calls.get("energy", -2.0)
+
+    monkeypatch.setitem(sys.modules, "aimnet", types.ModuleType("aimnet"))
+    monkeypatch.setitem(sys.modules, "aimnet.calculators", types.SimpleNamespace(
+        AIMNet2ASE=CalculatorStub, AIMNet2Calculator=Base))
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(
+        set_num_threads=lambda count: calls.update(threads=count)))
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "src" / "ase_calculator_workflows"))
+    worker = importlib.import_module("ase_calculator_workflows._aimnet2_worker")
+    monkeypatch.setattr(worker, "version", lambda name: "0.2.6")
+    model = tmp_path / "model.pt"
+    model.write_text("model")
+    digest = hashlib.sha256(model.read_bytes()).hexdigest()
+    monkeypatch.setattr(worker, "MODEL_CHECKSUMS", {digest})
+    (tmp_path / "aimnet2-input.json").write_text(json.dumps({
+        "aimnet2_model_path": str(model), "aimnet2_device": "cpu",
+        "nprocs": 2, "charge": 1, "multiplicity": 1,
+    }))
+    write(tmp_path / "geometry.xyz", Atoms("H", positions=[[0.125, 0, 0]]), format="xyz")
+    worker.main(tmp_path)
+    assert calls["charge"] == 1 and calls["mult"] == 1 and calls["threads"] == 2
+    assert calls["device"] == "cpu" and calls["info"] == {}
+    assert calls["positions"][0].tolist() == pytest.approx([0.125, 0, 0])
+    assert json.loads((tmp_path / "aimnet2-result.json").read_text())["model_sha256"] == digest
+    monkeypatch.setattr(worker, "version", lambda name: "0.3.0")
+    with pytest.raises(RuntimeError, match="0.2.6"):
+        worker.main(tmp_path)
+    monkeypatch.setattr(worker, "version", lambda name: "0.2.6")
+    calls["energy"] = float("nan")
+    with pytest.raises(RuntimeError, match="finite energy"):
+        worker.main(tmp_path)
+    calls["energy"] = -2.0
+    calls["mutate"] = True
+    with pytest.raises(RuntimeError, match="model changed"):
+        worker.main(tmp_path)
+    with pytest.raises(RuntimeError, match="official"):
+        worker.main(tmp_path)
+
+
+def test_aimnet2_cli_and_worker_dispatch(tmp_path, monkeypatch, capsys):
+    model = tmp_path / "model.pt"
+    model.write_text("model")
+    geometry = tmp_path / "water.xyz"
+    write(geometry, Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.8]]))
+
+    def fake_run(command, *, cwd, env, stdout, stderr, check):
+        assert Path(command[1]).name == "_aimnet2_worker.py"
+        settings = json.loads((cwd / "aimnet2-input.json").read_text())
+        assert settings["aimnet2_model_path"] == str(model)
+        assert settings["aimnet2_device"] == "cpu"
+        assert settings["charge"] == 0 and settings["multiplicity"] == 1
+        assert env["OMP_NUM_THREADS"] == "2"
+        (cwd / "aimnet2-result.json").write_text(json.dumps({
+            "energy_ev": -2.0, "ase_version": ase.__version__,
+            "aimnet2_version": "0.2.6", "model_sha256": "a" * 64,
+        }))
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert main(["--geometry", str(geometry), "--output", str(tmp_path / "run"),
+                 "--engine", "aimnet2", "--executable", sys.executable,
+                 "--method", "AIMNet2", "--basis", "none", "--charge", "0",
+                 "--multiplicity", "1", "--aimnet2-model-path", str(model),
+                 "--aimnet2-device", "cpu", "--nprocs", "2"]) == 0
+    assert "Energy:" in capsys.readouterr().out
+    metadata = json.loads((tmp_path / "run" / "metadata.json").read_text())
+    assert metadata["aimnet2_version"] == "0.2.6"
+    assert metadata["aimnet2_model_sha256"] == "a" * 64
+
+
+@pytest.mark.parametrize("charge", [0, 1])
+def test_installed_aimnet2_matches_direct_calculation(tmp_path, charge):
+    python = os.environ.get("ASE_WORKFLOWS_AIMNET2_PYTHON")
+    model = os.environ.get("ASE_WORKFLOWS_AIMNET2_MODEL")
+    if not python or not model:
+        pytest.skip("Set ASE_WORKFLOWS_AIMNET2_PYTHON and ASE_WORKFLOWS_AIMNET2_MODEL")
+    atoms = Atoms("OH3" if charge else "OH2", positions=(
+        [[0, 0, 0], [0.76, 0.58, 0], [-0.76, 0.58, 0], [0, -0.8, 0.6]]
+        if charge else [[0, 0, 0], [0.76, 0.58, 0], [-0.76, 0.58, 0]]))
+    atoms.info["charge"] = -100
+    result = run_single_point(atoms, tmp_path / "run", aimnet2_config(python, model, charge=charge, nprocs=1))
+    direct = """
+import json
+from ase import Atoms
+from aimnet.calculators import AIMNet2ASE, AIMNet2Calculator
+atoms = Atoms(SYMBOLS, positions=POSITIONS)
+atoms.calc = AIMNet2ASE(AIMNet2Calculator(MODEL, device="cpu"), charge=CHARGE)
+print(json.dumps({"energy": atoms.get_potential_energy()}))
+""".replace("SYMBOLS", repr(atoms.get_chemical_symbols())).replace("POSITIONS", repr(atoms.positions.tolist())) \
+    .replace("MODEL", repr(str(Path(model).resolve()))).replace("CHARGE", repr(charge))
+    env = os.environ.copy()
+    env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    process = subprocess.run([python, "-c", direct], cwd=tmp_path, env=env, text=True,
+                             capture_output=True, check=True)
+    assert result.energy_ev == pytest.approx(json.loads(process.stdout.splitlines()[-1])["energy"], abs=1e-6)
+    metadata = json.loads(result.metadata.read_text())
+    assert metadata["aimnet2_model_sha256"] == hashlib.sha256(Path(model).read_bytes()).hexdigest()
+    assert metadata["settings"]["charge"] == charge and atoms.info["charge"] == -100 and atoms.calc is None
 
 
 def test_lammps_options_are_rejected_for_other_engines(tmp_path, molecule):

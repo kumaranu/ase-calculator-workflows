@@ -4,7 +4,7 @@ A standalone Python API and CLI for **single-point energies** using ASE
 geometries. The electronic-structure engines are Gaussian, ORCA, NWChem, Psi4,
 PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
 Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, and SIESTA.
-MACE-OFF23 and TorchANI's ANI-2x provide machine-learned molecular potentials;
+MACE-OFF23, TorchANI's ANI-2x, and AIMNet2 provide machine-learned molecular potentials;
 MACE-MP, CHGNet, and MatGL/M3GNet provide machine-learned materials potentials. FAIR-Chem
 UMA provides machine-learned potentials for molecules and materials. OpenMM
 evaluates user-parameterized molecular mechanics systems. NequIP and DeePMD-kit
@@ -46,7 +46,9 @@ CHGNet requires an interpreter with `chgnet` and ASE installed. UMA requires
 interpreter with MatGL and ASE, plus a local M3GNet potential. NequIP requires
 an interpreter with NequIP 0.19.3 through 0.19.x and ASE, plus a compatible
 compiled model. DeePMD-kit requires an interpreter with DeePMD-kit 3.2.1
-through 3.2.x, ASE, a compatible backend, and a local model. OpenMM
+through 3.2.x, ASE, a compatible backend, and a local model. AIMNet2 requires
+Python 3.11 or later with `aimnet` 0.2.6 through 0.2.x and ASE, and an
+official local model. OpenMM
 requires an interpreter with `openmm` and ASE installed, plus a serialized
 OpenMM System.
 Tests normally use simulated engines.
@@ -84,6 +86,7 @@ ASE_WORKFLOWS_UMA_PYTHON=/path/to/uma-env/bin/python ASE_WORKFLOWS_UMA_MODEL=/pa
 ASE_WORKFLOWS_MATGL_PYTHON=/path/to/matgl-env/bin/python ASE_WORKFLOWS_MATGL_MODEL=/path/to/matgl-model python -m pytest
 ASE_WORKFLOWS_NEQUIP_PYTHON=/path/to/nequip-env/bin/python ASE_WORKFLOWS_NEQUIP_MODEL=/path/to/silicon.nequip.pt2 python -m pytest
 ASE_WORKFLOWS_DEEPMD_PYTHON=/path/to/deepmd-env/bin/python ASE_WORKFLOWS_DEEPMD_MODEL=/path/to/water.pth python -m pytest
+ASE_WORKFLOWS_AIMNET2_PYTHON=/path/to/aimnet-env/bin/python ASE_WORKFLOWS_AIMNET2_MODEL=/path/to/aimnet2_wb97m_d3_0.pt python -m pytest
 ASE_WORKFLOWS_DFTD4_PYTHON=/path/to/env-with-pyscf-and-dftd4/bin/python python -m pytest
 ASE_WORKFLOWS_OPENMM_PYTHON=/path/to/openmm-env/bin/python python -m pytest
 ASE_WORKFLOWS_TORCHANI_PYTHON=/path/to/torchani-env/bin/python python -m pytest
@@ -248,6 +251,11 @@ ase-single-point --geometry water.xyz --output water-deepmd \
   --engine deepmd --executable /path/to/deepmd-env/bin/python \
   --method DeePMD --basis none --charge 0 --multiplicity 1 \
   --deepmd-model-path /path/to/water-model.pth --nprocs 1
+
+ase-single-point --geometry water.xyz --output water-aimnet2 \
+  --engine aimnet2 --executable /path/to/aimnet-env/bin/python \
+  --method AIMNet2 --basis none --charge 0 --multiplicity 1 \
+  --aimnet2-model-path /path/to/aimnet2_wb97m_d3_0.pt --nprocs 1
 
 ase-single-point --geometry water.xyz --output water-uma \
   --engine uma --executable /path/to/uma-env/bin/python \
@@ -509,6 +517,29 @@ neighbor graph cause an error. CPU is the default; `--chgnet-device cuda`
 selects CUDA, and `--nprocs` sets PyTorch and BLAS/OpenMP thread counts.
 CHGNet uses float32 internally. Predictions can be unreliable outside the
 training domain; validate against appropriate references.
+
+AIMNet2 is a molecular machine-learned potential, not an electronic-structure
+calculation. Install `aimnet[ase]>=0.2.6,<0.3` in a separate Python 3.11+
+environment and supply a local official AIMNet2 wB97M-D3 ensemble member 0–3
+with `--aimnet2-model-path`. Obtain the files from the
+[official model guide](https://isayevlab.github.io/aimnetcentral/models/guide/);
+this workflow does not download them and verifies their official SHA-256
+before loading. Other model families and custom models are not supported.
+Check the model license and provenance; model loading may execute code.
+
+Use `--method AIMNet2 --basis none` and the molecule's integer `--charge`.
+Only singlets (`--multiplicity 1`) are supported; the standard model ignores
+spin. Input must be nonperiodic and unconstrained and contain only H, B, C,
+N, O, F, Si, P, S, Cl, As, Se, Br, or I. The workflow rejects H-H distances
+below 0.8 Angstrom, following the [model's known limitation](https://isayevlab.github.io/aimnetcentral/models/aimnet2/).
+The model was trained on isolated molecules, not bulk materials or surfaces,
+and may be unreliable outside its training domain or for multireference
+systems. Validate predictions independently. Input metadata and atomic
+properties other than positions and elements are ignored. CPU is the default;
+`--aimnet2-device cuda` selects CUDA and `--nprocs` sets thread counts.
+Only a single member's energy is returned, not an ensemble average,
+uncertainty, forces, or optimization. CPU inference was tested with member 0,
+AIMNet 0.2.6, and PyTorch 2.11.0; CUDA and other members were not tested.
 
 DeePMD-kit uses a machine-learned potential, not an electronic-structure
 calculation. Install DeePMD-kit 3.2.1 through 3.2.x, ASE, and the backend
@@ -920,6 +951,8 @@ SHA-256. The model is not copied.
 DeePMD-kit writes `geometry.json`, `deepmd-input.json`, `deepmd-result.json`,
 and `deepmd-worker.log`. The result records the model type map; metadata
 records the DeePMD-kit version and model SHA-256. The model is not copied.
+AIMNet2 writes `geometry.xyz`, `aimnet2-input.json`, `aimnet2-result.json`,
+and `aimnet2-worker.log`; metadata records its version and model SHA-256.
 When DFT-D4 is enabled, `dftd4-input.json`, `dftd4-result.json`, and
 `dftd4-worker.log` contain its settings and result. Metadata records the
 separate base and D4 energies, D4 package version, and resolved interpreter.
@@ -936,7 +969,7 @@ licensed files; handle and share it according to your VASP license.
 The engine may create additional files. Metadata is written last; failure can
 leave a partial directory without metadata. Gaussian and ORCA must report
 normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and LAMMPS; NWChem must report its timing
-marker, and the Psi4, PySCF, GPAW, MACE-OFF, MACE-MP, CHGNet, OpenMM, UMA, MatGL, NequIP, DeePMD-kit, and TorchANI Python calls must return successfully. PySCF,
+marker, and the Psi4, PySCF, GPAW, MACE-OFF, MACE-MP, CHGNet, OpenMM, UMA, MatGL, NequIP, DeePMD-kit, AIMNet2, and TorchANI Python calls must return successfully. PySCF,
 CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, ABINIT, FHI-aims, MOPAC, OpenMolcas, Dalton, CFOUR, and SIESTA must also converge their SCF calculations. All engines must return a
 finite energy, but these checks do not establish scientific validity. Check
 the original engine output and convergence.
@@ -1030,6 +1063,10 @@ input element to its model type).
 
 For DeePMD-kit, set `engine="deepmd"`, `method="DeePMD"`, `basis="none"`,
 and `deepmd_model_path` to a trusted local frozen model.
+
+For AIMNet2, set `engine="aimnet2"`, `method="AIMNet2"`, `basis="none"`,
+and `aimnet2_model_path` to an official model file. Optionally set
+`aimnet2_device` to `"cpu"` or `"cuda"`.
 
 To apply DFT-D4 to a supported base calculation, set `dftd4_python` to the
 interpreter containing ASE and dftd4.
