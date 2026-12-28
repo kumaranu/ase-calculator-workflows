@@ -15,8 +15,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run a single-point calculation.")
     parser.add_argument("--geometry", required=True, help="Single geometry in an ASE-supported format")
     parser.add_argument("--output", required=True, help="New output directory")
-    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip", "deepmd", "aimnet2", "molpro", "gromacs"))
-    parser.add_argument("--executable", required=True, help="Engine executable, or Python interpreter for Psi4/PySCF/GPAW/MACE/TorchANI/CHGNet/OpenMM/UMA/MatGL/NequIP/DeePMD-kit")
+    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip", "deepmd", "aimnet2", "molpro", "gromacs", "amber"))
+    parser.add_argument("--executable", required=True, help="Engine executable, or Python interpreter for Python-based engines including AMBER")
     parser.add_argument("--method", required=True, help="Engine-specific method, e.g. B3LYP")
     parser.add_argument("--basis", required=True, help="Engine-specific basis, e.g. def2-SVP")
     parser.add_argument("--charge", required=True, type=int)
@@ -61,6 +61,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--openmm-platform", choices=("CPU", "Reference", "CUDA", "OpenCL"),
                         help="OpenMM platform (default: CPU)")
     parser.add_argument("--gromacs-tpr-path", help="Path to a prepared GROMACS TPR topology")
+    parser.add_argument("--amber-topology-path", help="Path to a prepared AMBER prmtop")
     parser.add_argument("--uma-model-path", help="Path to a trusted local UMA checkpoint")
     parser.add_argument("--uma-task", choices=("omol", "omat", "oc20", "oc22", "oc25", "odac", "omc"),
                         help="UMA task matching the application and checkpoint")
@@ -121,6 +122,7 @@ def main(argv: list[str] | None = None) -> int:
             chgnet_device=args.chgnet_device,
             openmm_system_path=args.openmm_system_path, openmm_platform=args.openmm_platform,
             gromacs_tpr_path=args.gromacs_tpr_path,
+            amber_topology_path=args.amber_topology_path,
             uma_model_path=args.uma_model_path, uma_task=args.uma_task, uma_device=args.uma_device,
             dftd4_python=args.dftd4_python,
             matgl_model_dir=args.matgl_model_dir, matgl_device=args.matgl_device,
