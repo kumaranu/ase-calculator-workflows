@@ -475,10 +475,15 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
         if config.basis.lower() in ("gen", "mixed"):
             raise ValueError("Q-Chem requires a built-in basis set.")
     if config.engine == "xtb":
-        if config.method.lower() not in _XTB_METHODS:
-            raise ValueError("xTB method must be GFN0-xTB, GFN1-xTB, or GFN2-xTB.")
+        if config.method.lower() not in (*_XTB_METHODS, "gfn-ff"):
+            raise ValueError("xTB method must be GFN0-xTB, GFN1-xTB, GFN2-xTB, or GFN-FF.")
         if config.basis.lower() != "none":
             raise ValueError("xTB has no separate basis set; use 'none'.")
+        if config.method.lower() == "gfn-ff":
+            if config.multiplicity != 1:
+                raise ValueError("GFN-FF requires multiplicity 1 as a placeholder; it does not model spin.")
+            if np.any(atoms.numbers > 86):
+                raise ValueError("GFN-FF currently supports elements H through Rn.")
     abinit_options = (config.abinit_vacuum, config.abinit_cutoff, config.abinit_pseudopotentials)
     if config.engine == "abinit":
         if config.method.upper() != "PBE" or config.basis.lower() != "plane-wave":
@@ -730,7 +735,9 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             cell = np.ptp(atoms.positions, axis=0) + 2 * float(vacuum)
         if not np.isfinite(cell).all():
             raise ValueError(f"{config.engine.upper()} cell dimensions must be finite.")
-    if config.engine not in ("lammps", "mace_mp", "chgnet", "openmm", "matgl", "nequip", "deepmd") and (config.engine != "uma" or config.uma_task == "omol"):
+    if (config.engine not in ("lammps", "mace_mp", "chgnet", "openmm", "matgl", "nequip", "deepmd")
+            and (config.engine != "uma" or config.uma_task == "omol")
+            and not (config.engine == "xtb" and config.method.lower() == "gfn-ff")):
         electrons = int(atoms.numbers.sum()) - config.charge
         unpaired = config.multiplicity - 1
         if electrons < 0 or unpaired > electrons or (electrons - unpaired) % 2:
@@ -1871,16 +1878,20 @@ def _run_cp2k(atoms: Atoms, output: Path, config: SinglePointConfig, executable:
 
 
 def _run_xtb(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
-    write(output / "geometry.xyz", atoms, format="xyz")
+    force_field = config.method.lower() == "gfn-ff"
+    if force_field:
+        write(output / "geometry.xyz", atoms, format="xyz", fmt="% .17g")
+    else:
+        write(output / "geometry.xyz", atoms, format="xyz")
     log_path = output / "xtb.log"
     env = os.environ.copy()
     for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
         env[name] = str(config.nprocs)
-    command = [
-        str(executable), "geometry.xyz", "--sp", "--gfn", str(_XTB_METHODS[config.method.lower()]),
-        "--chrg", str(config.charge), "--uhf", str(config.multiplicity - 1),
-        "--parallel", str(config.nprocs), "--norestart", "--json",
-    ]
+    method_args = ["--gfnff"] if force_field else ["--gfn", str(_XTB_METHODS[config.method.lower()])]
+    command = [str(executable), "geometry.xyz", "--sp", *method_args, "--chrg", str(config.charge),
+               "--uhf", str(config.multiplicity - 1), "--parallel", str(config.nprocs), "--norestart"]
+    if not force_field:
+        command.append("--json")
     with log_path.open("w") as log:
         try:
             subprocess.run(command, cwd=output, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
@@ -1898,6 +1909,25 @@ def _run_xtb(atoms: Atoms, output: Path, config: SinglePointConfig, executable: 
         raise RuntimeError(f"xTB reported an invalid total energy; inspect {log_path}") from exc
     if not math.isfinite(energy_hartree):
         raise RuntimeError(f"xTB did not return a finite energy; inspect {log_path}")
+    if force_field:
+        if not re.search(r"(?m)^[ \t]*\|[ \t]*G F N - F F[ \t]*\|", log_text):
+            raise RuntimeError(f"xTB did not report the GFN-FF method; inspect {log_path}")
+        summaries = re.findall(r"(?m)^[ \t]*::[ \t]*total energy[ \t]+(\S+)[ \t]+Eh[ \t]*::", log_text)
+        charges = re.findall(r"(?m)^[ \t]*::[ \t]*total charge[ \t]+(\S+)[ \t]+e[ \t]*::", log_text)
+        versions = re.findall(r"(?m)^[ \t]*\*[ \t]*xtb version[ \t]+(\S+)", log_text)
+        if len(summaries) != 1 or len(charges) != 1 or len(versions) != 1:
+            raise RuntimeError(f"GFN-FF did not report one energy, charge, and xTB version; inspect {log_path}")
+        try:
+            summary_energy = float(summaries[0].replace("D", "E").replace("d", "e"))
+            total_charge = float(charges[0].replace("D", "E").replace("d", "e"))
+        except ValueError as exc:
+            raise RuntimeError(f"GFN-FF reported invalid energy or charge; inspect {log_path}") from exc
+        if (not math.isfinite(summary_energy)
+                or not math.isclose(summary_energy, energy_hartree, rel_tol=0.0, abs_tol=1e-8)):
+            raise RuntimeError(f"GFN-FF summary and final energies differ; inspect {log_path}")
+        if not math.isfinite(total_charge) or not math.isclose(total_charge, config.charge, rel_tol=0.0, abs_tol=1e-6):
+            raise RuntimeError(f"GFN-FF reported an unexpected charge; inspect {log_path}")
+        return energy_hartree * Hartree, versions[0]
     result_path = output / "xtbout.json"
     try:
         result = json.loads(result_path.read_text())
