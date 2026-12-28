@@ -35,7 +35,7 @@ python -m pytest
 Install and configure the desired engine separately, including any required
 licenses, environment variables, runtime libraries, and scratch space. No
 engine is included. Gaussian, ORCA, NWChem, xTB, CP2K, VASP, Quantum ESPRESSO,
-DFTB+, Q-Chem, and LAMMPS require their executable path or name on PATH. xTB must support `--json`; GFN0-xTB may require its
+DFTB+, Q-Chem, and LAMMPS require their executable path or name on PATH. GFN-xTB calculations require xTB with `--json`; GFN0-xTB may require its
 parameter directory in `XTBPATH`. For Psi4, PySCF, or GPAW, supply the path to a
 Python interpreter with ASE and the chosen engine installed; for Psi4 this
 is not the Psi4 command-line executable. MACE-OFF and MACE-MP require a Python
@@ -138,6 +138,10 @@ ase-single-point --geometry water.xyz --output water-pyscf \
 
 ase-single-point --geometry water.xyz --output water-xtb \
   --engine xtb --executable /path/to/xtb --method GFN2-xTB --basis none \
+  --charge 0 --multiplicity 1 --nprocs 1
+
+ase-single-point --geometry water.xyz --output water-gfnff \
+  --engine xtb --executable /path/to/xtb --method GFN-FF --basis none \
   --charge 0 --multiplicity 1 --nprocs 1
 
 ase-single-point --geometry water.xyz --output water-cp2k \
@@ -814,6 +818,19 @@ setting and thread environment. Multiplicity minus one is passed as `--uhf`,
 the number of unpaired electrons; this does not enable xTB's spin-polarized
 mode. Initial atomic charges and magnetic moments are ignored.
 
+`--method GFN-FF` selects xTB's non-electronic force field, not a GFN-xTB
+Hamiltonian. It automatically infers topology and uses the specified total
+charge. Only nonperiodic, unconstrained geometries with elements H through Rn
+are supported here. Set `--multiplicity 1` as a placeholder: GFN-FF does not
+model spin, and the usual electron-count/multiplicity parity check is not
+applied. Atomic charges and input metadata are ignored. Fragment charges and
+topology are inferred by xTB, not supplied by this workflow; inspect them and
+validate the result for the chemistry. Parameters and behavior may depend on
+the xTB installation and `XTBPATH`; configure and check them independently.
+GFN-FF has its own energy scale and includes dispersion; its energies should
+not be compared directly to electronic total energies. Only energy is exposed.
+CPU integration was tested with xTB 6.7.1.
+
 CP2K uses its command-line executable and currently supports PBE with the GPW
 method. Supply a basis from `BASIS_MOLOPT`, a pseudopotential from
 `GTH_POTENTIALS`, a vacuum padding in Angstrom on each side, and a plane-wave
@@ -910,8 +927,10 @@ files, `geometry.xyz` (or `geometry.json` for MACE-MP, CHGNet, OpenMM, UMA, MatG
 energy in eV. Psi4 and PySCF also write input settings, calculator output,
 worker logs, and results, and record the worker's ASE and engine versions in
 metadata. PySCF also writes an SCF checkpoint. xTB writes `xtb.log` and
-`xtbout.json` and records its version in metadata; its log energy is checked
-against the JSON energy.
+records its version in metadata. GFN-xTB also writes `xtbout.json`, whose
+energy is checked against the log. GFN-FF instead checks the final energy
+against the force-field summary and verifies the reported total charge; it
+may also write topology and charge files.
 CP2K writes `cp2k.inp` and `cp2k.log` and records its version in metadata.
 GPAW writes input settings, `gpaw.log`, a worker log, and results; metadata
 records the worker's ASE and GPAW versions.
@@ -1012,6 +1031,9 @@ config = SinglePointConfig(
 result = run_single_point(read_geometry("water.xyz"), "water-orca", config)
 print(result.energy_ev, result.metadata)
 ```
+
+For GFN-FF, set `engine="xtb"`, `method="GFN-FF"`, `basis="none"`, and
+`multiplicity=1`, and supply the xTB executable.
 
 For CP2K, set `engine="cp2k"` and pass `cp2k_vacuum` (Angstrom),
 `cp2k_cutoff` (Ry), and `cp2k_potential` to `SinglePointConfig` in addition to

@@ -182,13 +182,32 @@ if mode == "failure":
     print("simulated xTB failure")
     sys.exit(7)
 args = sys.argv[1:]
-method = args[args.index("--gfn") + 1]
 Path("arguments.json").write_text(json.dumps({
     "args": args,
     "threads": [os.environ.get(name) for name in
                 ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
     "geometry": Path("geometry.xyz").read_text(),
 }))
+if "--gfnff" in args:
+    charge = args[args.index("--chrg") + 1]
+    if mode != "missing-version":
+        print(" * xtb version 6.7.1 (test)")
+    if mode != "wrong-method":
+        print(" |                   G F N - F F                   |")
+    if mode != "missing-summary":
+        summary = "-2.0" if mode == "mismatch" else "nan" if mode == "summary-nan" else "-1.100000012300"
+        print(f" :: total energy {summary} Eh ::")
+    if mode != "missing-charge":
+        charge = "nan" if mode == "charge-nan" else "5" if mode == "wrong-charge" else charge
+        print(f" :: total charge {charge} e ::")
+    energy = "nan" if mode == "nan" else "-1.100000012300"
+    print(f" | TOTAL ENERGY {energy} Eh |")
+    if mode == "duplicate-energy":
+        print(f" | TOTAL ENERGY {energy} Eh |")
+    if mode != "missing-termination":
+        print("normal termination of xtb")
+    sys.exit(0)
+method = args[args.index("--gfn") + 1]
 result = {"total energy": -2.0 if mode == "mismatch" else -1.10000001,
           "method": "GFN1-xTB" if mode == "wrong-method" else f"GFN{method}-xTB",
           "xtb version": "test-version"}
@@ -2826,6 +2845,82 @@ def test_xtb_cli(tmp_path, fake_xtb, capsys):
             "--basis", "none", "--charge", "0", "--multiplicity", "1"]
     assert main(args) == 0
     assert "Energy:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("charge", [0, 1, -1])
+def test_gfnff_single_point(tmp_path, water, fake_xtb, charge):
+    water.positions[0, 0] = 0.123456789123456
+    water.info["charge"] = 42
+    original = water.copy()
+    result = run_single_point(
+        water, tmp_path / "run", config("xtb", fake_xtb, method="GFN-FF",
+                                        basis="none", charge=charge, multiplicity=1),
+    )
+    args = json.loads((result.output_dir / "arguments.json").read_text())["args"]
+    assert "--gfnff" in args and "--gfn" not in args and "--json" not in args
+    assert args[args.index("--chrg") + 1] == str(charge)
+    assert args[args.index("--uhf") + 1] == "0"
+    assert read(result.output_dir / "geometry.xyz").positions == pytest.approx(original.positions, abs=1e-15)
+    assert result.energy_ev == pytest.approx(-1.1000000123 * Hartree, abs=1e-10)
+    metadata = json.loads(result.metadata.read_text())
+    assert metadata["xtb_version"] == "6.7.1" and metadata["settings"]["method"] == "GFN-FF"
+    assert water.info["charge"] == 42 and water.calc is None
+
+
+@pytest.mark.parametrize("mode,message", [
+    ("failure", "failed"), ("missing-termination", "normal termination"),
+    ("wrong-method", "GFN-FF method"), ("nan", "finite energy"),
+    ("duplicate-energy", "one total energy"), ("missing-summary", "one energy"),
+    ("missing-charge", "one energy"), ("missing-version", "one energy"),
+    ("mismatch", "energies differ"), ("summary-nan", "energies differ"),
+    ("wrong-charge", "unexpected charge"), ("charge-nan", "unexpected charge"),
+])
+def test_gfnff_failures(tmp_path, water, fake_xtb, monkeypatch, mode, message):
+    monkeypatch.setenv("FAKE_XTB_MODE", mode)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match=message):
+        run_single_point(water, output, config("xtb", fake_xtb, method="GFN-FF", basis="none"))
+    assert not (output / "metadata.json").exists()
+
+
+def test_gfnff_validation_and_cli(tmp_path, water, fake_xtb, capsys):
+    cfg = config("xtb", fake_xtb, method="GFN-FF", basis="none", multiplicity=2)
+    with pytest.raises(ValueError, match="does not model spin"):
+        run_single_point(water, tmp_path / "bad-spin", cfg)
+    with pytest.raises(ValueError, match="H through Rn"):
+        run_single_point(Atoms("Fr"), tmp_path / "bad-element",
+                         config("xtb", fake_xtb, method="GFN-FF", basis="none"))
+    xyz = tmp_path / "water.xyz"
+    write(xyz, water)
+    assert main(["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+                 "--engine", "xtb", "--executable", fake_xtb, "--method", "GFN-FF",
+                 "--basis", "none", "--charge", "1", "--multiplicity", "1"]) == 0
+    assert "Energy:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("charge", [0, 1])
+def test_installed_gfnff_matches_direct_run(tmp_path, water, charge):
+    program = os.environ.get("ASE_WORKFLOWS_XTB_EXECUTABLE")
+    if not program:
+        pytest.skip("Set ASE_WORKFLOWS_XTB_EXECUTABLE to an xTB executable")
+    result = run_single_point(
+        water, tmp_path / "workflow",
+        config("xtb", program, method="GFN-FF", basis="none", charge=charge, nprocs=1),
+    )
+    direct = tmp_path / "direct"
+    direct.mkdir()
+    write(direct / "water.xyz", water, format="xyz", fmt="% .17g")
+    env = os.environ.copy()
+    env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    process = subprocess.run(
+        [str(Path(program).resolve()), "water.xyz", "--sp", "--gfnff", "--chrg", str(charge),
+         "--uhf", "0", "--parallel", "1", "--norestart"],
+        cwd=direct, env=env, text=True, capture_output=True, check=True,
+    )
+    energy = re.findall(r"(?m)^\s*\|\s*TOTAL ENERGY\s+(\S+)\s+Eh\s*\|", process.stdout)
+    assert len(energy) == 1
+    assert result.energy_ev / Hartree == pytest.approx(float(energy[0]), abs=1e-9)
+    assert not (result.output_dir / "xtbout.json").exists()
 
 
 @pytest.mark.parametrize("method,charge,multiplicity,energy_hartree", [
