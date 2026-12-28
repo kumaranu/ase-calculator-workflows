@@ -7,8 +7,8 @@ Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR
 MACE-OFF23 and TorchANI's ANI-2x provide machine-learned molecular potentials;
 MACE-MP, CHGNet, and MatGL/M3GNet provide machine-learned materials potentials. FAIR-Chem
 UMA provides machine-learned potentials for molecules and materials. OpenMM
-evaluates user-parameterized molecular mechanics systems. NequIP runs
-user-supplied compiled machine-learned potentials. LAMMPS
+evaluates user-parameterized molecular mechanics systems. NequIP and DeePMD-kit
+run user-supplied machine-learned potentials. LAMMPS
 supports a classical Lennard-Jones model for single-element atomic clusters.
 An optional DFT-D4 dispersion correction is available for selected
 electronic-structure calculations.
@@ -45,7 +45,8 @@ CHGNet requires an interpreter with `chgnet` and ASE installed. UMA requires
 `fairchem-core` and ASE, plus a local UMA checkpoint. MatGL requires an
 interpreter with MatGL and ASE, plus a local M3GNet potential. NequIP requires
 an interpreter with NequIP 0.19.3 through 0.19.x and ASE, plus a compatible
-compiled model. OpenMM
+compiled model. DeePMD-kit requires an interpreter with DeePMD-kit 3.2.1
+through 3.2.x, ASE, a compatible backend, and a local model. OpenMM
 requires an interpreter with `openmm` and ASE installed, plus a serialized
 OpenMM System.
 Tests normally use simulated engines.
@@ -82,6 +83,7 @@ ASE_WORKFLOWS_CHGNET_PYTHON=/path/to/chgnet-env/bin/python python -m pytest
 ASE_WORKFLOWS_UMA_PYTHON=/path/to/uma-env/bin/python ASE_WORKFLOWS_UMA_MODEL=/path/to/uma.pt python -m pytest
 ASE_WORKFLOWS_MATGL_PYTHON=/path/to/matgl-env/bin/python ASE_WORKFLOWS_MATGL_MODEL=/path/to/matgl-model python -m pytest
 ASE_WORKFLOWS_NEQUIP_PYTHON=/path/to/nequip-env/bin/python ASE_WORKFLOWS_NEQUIP_MODEL=/path/to/silicon.nequip.pt2 python -m pytest
+ASE_WORKFLOWS_DEEPMD_PYTHON=/path/to/deepmd-env/bin/python ASE_WORKFLOWS_DEEPMD_MODEL=/path/to/water.pth python -m pytest
 ASE_WORKFLOWS_DFTD4_PYTHON=/path/to/env-with-pyscf-and-dftd4/bin/python python -m pytest
 ASE_WORKFLOWS_OPENMM_PYTHON=/path/to/openmm-env/bin/python python -m pytest
 ASE_WORKFLOWS_TORCHANI_PYTHON=/path/to/torchani-env/bin/python python -m pytest
@@ -92,6 +94,8 @@ For the Quantum ESPRESSO integration tests, the UPF directory must contain
 `H.UPF` and `O.UPF`.
 The NequIP integration tests require a CPU-compiled model accepting silicon
 with model type `Si`; tests compare inference against the direct ASE calculator.
+The DeePMD-kit integration tests require a compatible model with `H` and `O`
+types and compare inference against its ASE calculator.
 The DFTB+ integration tests require a compatible Slater-Koster set containing
 H-H, H-O, O-H, and O-O parameters, such as mio-1-1.
 The ABINIT tests require compatible scalar-relativistic PBE PSP8 files named
@@ -240,6 +244,11 @@ ase-single-point --geometry crystal.cif --output crystal-nequip \
   --nequip-model-path /path/to/model.nequip.pt2 \
   --nequip-energy-units-to-ev 1 --nequip-length-units-to-angstrom 1 --nprocs 1
 
+ase-single-point --geometry water.xyz --output water-deepmd \
+  --engine deepmd --executable /path/to/deepmd-env/bin/python \
+  --method DeePMD --basis none --charge 0 --multiplicity 1 \
+  --deepmd-model-path /path/to/water-model.pth --nprocs 1
+
 ase-single-point --geometry water.xyz --output water-uma \
   --engine uma --executable /path/to/uma-env/bin/python \
   --method UMA --basis none --charge 0 --multiplicity 1 \
@@ -258,7 +267,7 @@ ase-single-point --geometry argon.xyz --output argon-lammps \
 
 Input must have exactly one geometry, explicit atoms including hydrogens, and
 finite coordinates. Inputs must be nonperiodic except for MACE-MP, CHGNet,
-OpenMM, UMA, MatGL, and NequIP.
+OpenMM, UMA, MatGL, NequIP, and DeePMD-kit.
 The method and basis must each be a single
 engine-specific token; arbitrary engine input blocks are not supported. For
 electronic-structure engines, charge is the total integer charge and
@@ -500,6 +509,37 @@ neighbor graph cause an error. CPU is the default; `--chgnet-device cuda`
 selects CUDA, and `--nprocs` sets PyTorch and BLAS/OpenMP thread counts.
 CHGNet uses float32 internally. Predictions can be unreliable outside the
 training domain; validate against appropriate references.
+
+DeePMD-kit uses a machine-learned potential, not an electronic-structure
+calculation. Install DeePMD-kit 3.2.1 through 3.2.x, ASE, and the backend
+required by your model in the interpreter passed as `--executable`. Supply a
+**trusted** local model file with `--deepmd-model-path`; model loading may
+execute code. This workflow does not download the model. For multitask
+models, select the desired head when freezing the model. Check its provenance, license,
+supported elements, training domain, units, and backend requirements.
+Frozen single-file `.pb`, `.pth`, `.pt2`, and `.pte` models are accepted.
+Unfrozen `.pt` checkpoints and Paddle `.json` models, which require an
+additional parameters file, are not supported.
+The workflow expects the model's energy and length units to be eV and
+Angstrom. Its model type map must uniquely identify the input elements by
+chemical symbol; custom mappings are not supported.
+
+Use `--method DeePMD --basis none --charge 0 --multiplicity 1`. These are
+placeholders, not electronic-state controls. Models requiring frame or atomic
+parameters, magnetic moments, charge-spin embeddings, or electric fields are
+not supported. Only fully periodic or nonperiodic geometries are accepted:
+the DeePMD ASE adapter treats any periodic axis as fully periodic. Periodic
+inputs require a finite, full-rank cell. Constraints are rejected; initial
+charges, magnetic moments, tags, velocities, and input metadata are ignored.
+The backend and device are selected by DeePMD-kit and its environment, not
+by this workflow. `--nprocs` sets DeePMD intra-op and BLAS/OpenMP thread
+counts; inter-op threads are set to one. See the [DeePMD ASE guide](https://docs.deepmodeling.com/projects/deepmd/en/latest/third-party/ase.html)
+and [runtime environment variables](https://docs.deepmodeling.com/projects/deepmd/en/latest/env.html).
+Model accuracy depends on its training data; validate against appropriate
+references. Only energy is exposed, not forces, stress, or optimization.
+CPU integration was tested with an official PyTorch `.pth` test model,
+DeePMD-kit 3.2.1, and PyTorch 2.11.0. Other formats and GPU inference were
+not tested.
 
 NequIP uses a machine-learned potential, not an electronic-structure
 calculation. Install NequIP 0.19.3 through 0.19.x and ASE in the Python
@@ -812,7 +852,7 @@ parameters and method are suitable for the system; use DFTB+ directly for
 additional methods and spin-polarized calculations.
 
 The output directory must not already exist. It contains engine input/output
-files, `geometry.xyz` (or `geometry.json` for MACE-MP, CHGNet, OpenMM, UMA, MatGL, and NequIP), and `metadata.json` with the settings, ASE version, and
+files, `geometry.xyz` (or `geometry.json` for MACE-MP, CHGNet, OpenMM, UMA, MatGL, NequIP, and DeePMD-kit), and `metadata.json` with the settings, ASE version, and
 energy in eV. Psi4 and PySCF also write input settings, calculator output,
 worker logs, and results, and record the worker's ASE and engine versions in
 metadata. PySCF also writes an SCF checkpoint. xTB writes `xtb.log` and
@@ -877,6 +917,9 @@ are not copied.
 NequIP writes `geometry.json`, `nequip-input.json`, `nequip-result.json`, and
 `nequip-worker.log`; metadata records the NequIP version and compiled-model
 SHA-256. The model is not copied.
+DeePMD-kit writes `geometry.json`, `deepmd-input.json`, `deepmd-result.json`,
+and `deepmd-worker.log`. The result records the model type map; metadata
+records the DeePMD-kit version and model SHA-256. The model is not copied.
 When DFT-D4 is enabled, `dftd4-input.json`, `dftd4-result.json`, and
 `dftd4-worker.log` contain its settings and result. Metadata records the
 separate base and D4 energies, D4 package version, and resolved interpreter.
@@ -893,7 +936,7 @@ licensed files; handle and share it according to your VASP license.
 The engine may create additional files. Metadata is written last; failure can
 leave a partial directory without metadata. Gaussian and ORCA must report
 normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and LAMMPS; NWChem must report its timing
-marker, and the Psi4, PySCF, GPAW, MACE-OFF, MACE-MP, CHGNet, OpenMM, UMA, MatGL, NequIP, and TorchANI Python calls must return successfully. PySCF,
+marker, and the Psi4, PySCF, GPAW, MACE-OFF, MACE-MP, CHGNet, OpenMM, UMA, MatGL, NequIP, DeePMD-kit, and TorchANI Python calls must return successfully. PySCF,
 CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, ABINIT, FHI-aims, MOPAC, OpenMolcas, Dalton, CFOUR, and SIESTA must also converge their SCF calculations. All engines must return a
 finite energy, but these checks do not establish scientific validity. Check
 the original engine output and convergence.
@@ -984,6 +1027,9 @@ For NequIP, set `engine="nequip"`, `method="NequIP"`, `basis="none"`,
 `nequip_energy_units_to_ev` and `nequip_length_units_to_angstrom` factors.
 Optionally set `nequip_device` and `nequip_species_map` (a mapping of each
 input element to its model type).
+
+For DeePMD-kit, set `engine="deepmd"`, `method="DeePMD"`, `basis="none"`,
+and `deepmd_model_path` to a trusted local frozen model.
 
 To apply DFT-D4 to a supported base calculation, set `dftd4_python` to the
 interpreter containing ASE and dftd4.

@@ -15,8 +15,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run a single-point calculation.")
     parser.add_argument("--geometry", required=True, help="Single geometry in an ASE-supported format")
     parser.add_argument("--output", required=True, help="New output directory")
-    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip"))
-    parser.add_argument("--executable", required=True, help="Engine executable, or Python interpreter for Psi4/PySCF/GPAW/MACE/TorchANI/CHGNet/OpenMM/UMA/MatGL/NequIP")
+    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip", "deepmd"))
+    parser.add_argument("--executable", required=True, help="Engine executable, or Python interpreter for Psi4/PySCF/GPAW/MACE/TorchANI/CHGNet/OpenMM/UMA/MatGL/NequIP/DeePMD-kit")
     parser.add_argument("--method", required=True, help="Engine-specific method, e.g. B3LYP")
     parser.add_argument("--basis", required=True, help="Engine-specific basis, e.g. def2-SVP")
     parser.add_argument("--charge", required=True, type=int)
@@ -73,6 +73,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--nequip-length-units-to-angstrom", type=float, help="Angstrom per model length unit")
     parser.add_argument("--nequip-species-map", nargs=2, action="append", metavar=("ELEMENT", "TYPE"),
                         help="Map each input element to its model type; default assumes identical names")
+    parser.add_argument("--deepmd-model-path", help="Path to a trusted local DeePMD-kit model")
     args = parser.parse_args(argv)
     try:
         pseudos = args.espresso_pseudopotential
@@ -123,6 +124,7 @@ def main(argv: list[str] | None = None) -> int:
             nequip_energy_units_to_ev=args.nequip_energy_units_to_ev,
             nequip_length_units_to_angstrom=args.nequip_length_units_to_angstrom,
             nequip_species_map=dict(nequip_mapping) if nequip_mapping is not None else None,
+            deepmd_model_path=args.deepmd_model_path,
         )
         result = run_single_point(read_geometry(args.geometry), args.output, config)
     except (ValueError, OSError, RuntimeError, CalculatorError, CalledProcessError) as exc:
