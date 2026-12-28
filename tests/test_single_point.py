@@ -2955,11 +2955,15 @@ def mace_off(model, device, default_dtype):
                 "environment": [os.environ.get(name) for name in
                                 ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
                 "symbols": atoms.get_chemical_symbols(), "positions": atoms.positions.tolist(),
+                "cell": atoms.cell.array.tolist(), "pbc": atoms.pbc.tolist(),
+                "charges": atoms.get_initial_charges().tolist(),
+                "magmoms": atoms.get_initial_magnetic_moments().tolist(),
             }))
             if os.environ.get("FAKE_MACE_MUTATE"):
                 model.write_bytes(b"changed")
             self.results["energy"] = float(os.environ.get("FAKE_MACE_ENERGY", "-5.25"))
     return FakeCalculator()
+mace_mp = mace_off
 """)
     (tmp_path / "torch.py").write_text("""\
 import os
@@ -3093,6 +3097,120 @@ print(json.dumps({"energy": atoms.get_potential_energy()}))
     reference = json.loads(process.stdout.splitlines()[-1])
     assert result.energy_ev == pytest.approx(reference["energy"], abs=1e-10)
     assert json.loads(result.metadata.read_text())["mace_off_version"]
+
+
+def mace_mp_config(program, checkpoint, **overrides):
+    values = dict(method="MACE-MP", basis="none", mace_model_path=checkpoint)
+    values.update(overrides)
+    return config("mace_mp", program, **values)
+
+
+@pytest.mark.parametrize("pbc", [[True, True, True], [True, True, False], [False, False, False]])
+def test_mace_mp_worker_preserves_structure(tmp_path, fake_mace, mace_checkpoint, pbc):
+    atoms = Atoms("Na", positions=[[0.123456789012345, 0.4, 0.6]],
+                  cell=[[3.123456789012345, 0.1, 0], [0, 3.5, 0.2], [0, 0, 4]],
+                  pbc=pbc)
+    atoms.set_initial_charges([0.3])
+    atoms.set_initial_magnetic_moments([2])
+    result = run_single_point(atoms, tmp_path / "run with spaces",
+                              mace_mp_config(sys.executable, mace_checkpoint, mace_device="cuda"))
+    recorded = json.loads((result.output_dir / "mace-recorded.json").read_text())
+    assert recorded["model"] == mace_checkpoint
+    assert recorded["device"] == "cuda" and recorded["dtype"] == "float64"
+    assert recorded["threads"] == "2" and recorded["environment"] == ["2"] * 3
+    assert recorded["positions"] == pytest.approx(atoms.positions, rel=0, abs=1e-15)
+    assert recorded["cell"] == pytest.approx(atoms.cell.array, rel=0, abs=1e-15)
+    assert recorded["pbc"] == pbc
+    assert recorded["charges"] == [0] and recorded["magmoms"] == [0]
+    assert atoms.get_initial_charges() == pytest.approx([0.3])
+    assert atoms.get_initial_magnetic_moments() == pytest.approx([2])
+    assert atoms.calc is None
+    assert result.energy_ev == pytest.approx(-5.25)
+    metadata = json.loads(result.metadata.read_text())
+    assert metadata["mace_mp_version"] == "test-mace"
+    assert metadata["mace_model_sha256"] == hashlib.sha256(b"test model").hexdigest()
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "MACE-OFF23"}, {"basis": "STO-3G"}, {"charge": 1},
+    {"multiplicity": 3}, {"mace_model_path": None}, {"mace_device": "gpu"},
+])
+def test_mace_mp_invalid_settings(tmp_path, mace_checkpoint, overrides):
+    with pytest.raises(ValueError):
+        run_single_point(Atoms("Na"), tmp_path / "run",
+                         mace_mp_config(sys.executable, mace_checkpoint, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+def test_mace_mp_invalid_cell(tmp_path, mace_checkpoint):
+    atoms = Atoms("Na", cell=[[1, 0, 0], [2, 0, 0], [0, 0, 3]], pbc=True)
+    with pytest.raises(ValueError, match="linearly independent"):
+        run_single_point(atoms, tmp_path / "run", mace_mp_config(sys.executable, mace_checkpoint))
+    atoms.cell[0, 0] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        run_single_point(atoms, tmp_path / "run", mace_mp_config(sys.executable, mace_checkpoint))
+    assert not (tmp_path / "run").exists()
+
+
+def test_mace_mp_rejects_constraints(tmp_path, mace_checkpoint):
+    from ase.constraints import FixAtoms
+
+    atoms = Atoms("Na", cell=[3, 3, 3], pbc=True)
+    atoms.set_constraint(FixAtoms(indices=[0]))
+    with pytest.raises(ValueError, match="unconstrained"):
+        run_single_point(atoms, tmp_path / "run", mace_mp_config(sys.executable, mace_checkpoint))
+    assert not (tmp_path / "run").exists()
+
+
+@pytest.mark.parametrize("variable,value,message", [
+    ("FAKE_MACE_FAILURE", "1", "simulated MACE failure"),
+    ("FAKE_MACE_ENERGY", "nan", "finite energy"),
+    ("FAKE_MACE_MUTATE", "1", "checkpoint changed"),
+])
+def test_mace_mp_worker_failure(tmp_path, fake_mace, mace_checkpoint, monkeypatch, variable, value, message):
+    monkeypatch.setenv(variable, value)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="MACE-MP worker failed"):
+        run_single_point(Atoms("Na"), output, mace_mp_config(sys.executable, mace_checkpoint))
+    assert message in (output / "mace_mp-worker.log").read_text()
+    assert not (output / "metadata.json").exists()
+
+
+def test_mace_mp_cli(tmp_path, fake_mace, mace_checkpoint, capsys):
+    structure = tmp_path / "sodium.extxyz"
+    write(structure, Atoms("Na", cell=[3, 3, 3], pbc=True))
+    assert main(["--geometry", str(structure), "--output", str(tmp_path / "run"),
+                 "--engine", "mace_mp", "--executable", sys.executable,
+                 "--method", "MACE-MP", "--basis", "none", "--charge", "0",
+                 "--multiplicity", "1", "--mace-model-path", mace_checkpoint]) == 0
+    assert "Energy:" in capsys.readouterr().out
+    assert json.loads((tmp_path / "run" / "mace-recorded.json").read_text())["pbc"] == [True] * 3
+
+
+@pytest.mark.parametrize("pbc", [[True, True, True], [True, True, False]])
+def test_installed_mace_mp_matches_direct_calculation(tmp_path, pbc):
+    python = os.environ.get("ASE_WORKFLOWS_MACE_PYTHON")
+    checkpoint = os.environ.get("ASE_WORKFLOWS_MACE_MP_MODEL")
+    if not python or not checkpoint:
+        pytest.skip("Set ASE_WORKFLOWS_MACE_PYTHON and ASE_WORKFLOWS_MACE_MP_MODEL")
+    atoms = Atoms("Si2", positions=[[0, 0, 0], [1.3575, 1.3575, 1.3575]], cell=[5.43] * 3, pbc=pbc)
+    result = run_single_point(atoms, tmp_path / "run", mace_mp_config(python, checkpoint, nprocs=1))
+    direct = """
+import json
+from pathlib import Path
+from ase import Atoms
+from mace.calculators import mace_mp
+import torch
+torch.set_num_threads(1)
+atoms = Atoms("Si2", positions=[[0, 0, 0], [1.3575, 1.3575, 1.3575]], cell=[5.43] * 3, pbc=PBC)
+atoms.calc = mace_mp(model=Path(MODEL), device="cpu", default_dtype="float64")
+print(json.dumps({"energy": atoms.get_potential_energy()}))
+""".replace("MODEL", repr(str(Path(checkpoint).resolve()))).replace("PBC", repr(pbc))
+    env = os.environ.copy()
+    env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    process = subprocess.run([python, "-c", direct], cwd=tmp_path, env=env, text=True,
+                             capture_output=True, check=True)
+    assert result.energy_ev == pytest.approx(json.loads(process.stdout.splitlines()[-1])["energy"], abs=1e-10)
 
 
 def gpaw_config(program, **overrides):

@@ -4,7 +4,8 @@ A standalone Python API and CLI for **single-point energies** using ASE
 geometries. The electronic-structure engines are Gaussian, ORCA, NWChem, Psi4,
 PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
 Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, and SIESTA.
-MACE-OFF23 and TorchANI's ANI-2x provide machine-learned molecular potentials. LAMMPS
+MACE-OFF23 and TorchANI's ANI-2x provide machine-learned molecular potentials;
+MACE-MP provides a machine-learned materials potential. LAMMPS
 supports a classical Lennard-Jones model for single-element atomic clusters.
 This is separate from the docking website and can be integrated later. Other
 calculators and workflows are not yet implemented.
@@ -32,7 +33,7 @@ engine is included. Gaussian, ORCA, NWChem, xTB, CP2K, VASP, Quantum ESPRESSO,
 DFTB+, Q-Chem, and LAMMPS require their executable path or name on PATH. xTB must support `--json`; GFN0-xTB may require its
 parameter directory in `XTBPATH`. For Psi4, PySCF, or GPAW, supply the path to a
 Python interpreter with ASE and the chosen engine installed; for Psi4 this
-is not the Psi4 command-line executable. MACE-OFF also requires a Python
+is not the Psi4 command-line executable. MACE-OFF and MACE-MP require a Python
 interpreter with ASE and `mace-torch` installed and a separate local model
 checkpoint. TorchANI requires an interpreter with ASE, PyTorch, and `torchani`.
 Tests normally use simulated engines.
@@ -64,6 +65,7 @@ ASE_WORKFLOWS_DALTON_EXECUTABLE=/path/to/dalton python -m pytest
 ASE_WORKFLOWS_CFOUR_EXECUTABLE=/path/to/xcfour ASE_WORKFLOWS_CFOUR_GENBAS=/path/to/GENBAS python -m pytest
 ASE_WORKFLOWS_SIESTA_EXECUTABLE=/path/to/siesta ASE_WORKFLOWS_SIESTA_PSEUDOS=/path/to/psml-files python -m pytest
 ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_OFF_MODEL=/path/to/MACE-OFF23_small.model python -m pytest
+ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_MP_MODEL=/path/to/mace-mp.model python -m pytest
 ASE_WORKFLOWS_TORCHANI_PYTHON=/path/to/torchani-env/bin/python python -m pytest
 ASE_WORKFLOWS_LAMMPS_EXECUTABLE=/path/to/lmp python -m pytest
 ```
@@ -198,6 +200,11 @@ ase-single-point --geometry water.xyz --output water-ani \
   --engine torchani --executable /path/to/torchani-env/bin/python \
   --method ANI-2x --basis none --charge 0 --multiplicity 1 --nprocs 1
 
+ase-single-point --geometry crystal.cif --output crystal-mace \
+  --engine mace_mp --executable /path/to/mace-env/bin/python \
+  --method MACE-MP --basis none --charge 0 --multiplicity 1 \
+  --mace-model-path /path/to/mace-mp.model --nprocs 1
+
 ase-single-point --geometry argon.xyz --output argon-lammps \
   --engine lammps --executable /path/to/lmp --method LJ --basis none \
   --lammps-epsilon 0.0103 --lammps-sigma 3.4 --lammps-cutoff 8.5 \
@@ -205,7 +212,8 @@ ase-single-point --geometry argon.xyz --output argon-lammps \
 ```
 
 Input must have exactly one geometry, explicit atoms including hydrogens, and
-non-periodic finite coordinates. The method and basis must each be a single
+finite coordinates. Inputs must be nonperiodic except for MACE-MP, which also
+supports periodic cells. The method and basis must each be a single
 engine-specific token; arbitrary engine input blocks are not supported. For
 electronic-structure engines, charge is the total integer charge and
 multiplicity is 2S+1. Basic electron-count consistency is checked, not the
@@ -405,6 +413,29 @@ Check results against suitable references. Only energies are exposed here;
 forces, optimization, periodic input, charged systems, and open-shell
 systems are not implemented.
 
+MACE-MP is a short-range machine-learned potential trained on materials, not
+an electronic-structure calculation. Install `mace-torch` and ASE in the Python
+environment passed as `--executable`, and obtain a
+[MACE-MP checkpoint](https://github.com/ACEsuit/mace-mp) separately. Supply
+its local path with `--mace-model-path`; this workflow does not download it.
+MACE-MP-0 and MACE-MPA-0 weights are MIT licensed, but other MACE models can
+have different licenses. Verify the license and use only a **trusted**
+checkpoint: loading it can execute code. The workflow cannot verify its identity.
+The CPU integration was tested with MACE-MP-0 small, `mace-torch` 0.3.17,
+and PyTorch 2.9.1; compatibility depends on package versions.
+
+Use `--method MACE-MP --basis none --charge 0 --multiplicity 1`; these basis,
+charge, and multiplicity values are required placeholders, not electronic
+state controls. Periodic, partially periodic, and nonperiodic structures are
+accepted; periodic cell vectors must be finite and linearly independent. The
+input cell and periodic boundaries are preserved. Initial charges, magnetic
+moments, velocities, and constraints are not used; constrained inputs are
+rejected. CPU and float64 inference are the defaults; `--mace-device cuda`
+selects CUDA, and `--nprocs` sets PyTorch and BLAS/OpenMP thread counts.
+Supported elements depend on the checkpoint. Predictions can be unreliable
+outside its training domain; validate against appropriate references. Only
+energy is exposed, not forces, stress, or optimization.
+
 TorchANI provides the pretrained [ANI-2x](https://aiqm.github.io/torchani/)
 ensemble, a short-range machine-learned potential, not a quantum-chemistry
 calculation. Install TorchANI, PyTorch, and ASE in the Python environment
@@ -549,7 +580,7 @@ parameters and method are suitable for the system; use DFTB+ directly for
 additional methods and spin-polarized calculations.
 
 The output directory must not already exist. It contains engine input/output
-files, `geometry.xyz`, and `metadata.json` with the settings, ASE version, and
+files, `geometry.xyz` (or `geometry.json` for MACE-MP), and `metadata.json` with the settings, ASE version, and
 energy in eV. Psi4 and PySCF also write input settings, calculator output,
 worker logs, and results, and record the worker's ASE and engine versions in
 metadata. PySCF also writes an SCF checkpoint. xTB writes `xtb.log` and
@@ -593,6 +624,9 @@ their licenses.
 MACE-OFF writes `mace_off-input.json`, `mace_off-result.json`, and
 `mace_off-worker.log`; metadata records the MACE version and checkpoint
 SHA-256. The checkpoint itself is not copied.
+MACE-MP writes `geometry.json` in ASE JSON format, `mace_mp-input.json`,
+`mace_mp-result.json`, and `mace_mp-worker.log`; metadata records its MACE
+version and checkpoint SHA-256. The checkpoint itself is not copied.
 TorchANI writes `torchani-input.json`, `torchani-result.json`, and
 `torchani-worker.log`; metadata records the TorchANI version and a SHA-256
 fingerprint of the loaded model state (tensor names, types, shapes, and data).
@@ -605,7 +639,7 @@ licensed files; handle and share it according to your VASP license.
 The engine may create additional files. Metadata is written last; failure can
 leave a partial directory without metadata. Gaussian and ORCA must report
 normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and LAMMPS; NWChem must report its timing
-marker, and the Psi4, PySCF, GPAW, MACE-OFF, and TorchANI Python calls must return successfully. PySCF,
+marker, and the Psi4, PySCF, GPAW, MACE-OFF, MACE-MP, and TorchANI Python calls must return successfully. PySCF,
 CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, ABINIT, FHI-aims, MOPAC, OpenMolcas, Dalton, CFOUR, and SIESTA must also converge their SCF calculations. All engines must return a
 finite energy, but these checks do not establish scientific validity. Check
 the original engine output and convergence.
@@ -672,6 +706,9 @@ mapping element symbols to PSML file paths).
 For MACE-OFF23, set `engine="mace_off"`, `method="MACE-OFF23"`,
 `basis="none"`, and `mace_model_path` to a trusted local checkpoint.
 Optionally set `mace_device` to `"cpu"` or `"cuda"`.
+
+For MACE-MP, set `engine="mace_mp"`, `method="MACE-MP"`, `basis="none"`,
+and `mace_model_path` to a trusted local checkpoint. `mace_device` is optional.
 
 For ANI-2x, set `engine="torchani"`, `method="ANI-2x"`, and `basis="none"`.
 Optionally set `torchani_device` to `"cpu"` or `"cuda"`.
