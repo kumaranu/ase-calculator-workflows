@@ -75,6 +75,7 @@ class SinglePointConfig:
     mace_model_path: str | None = None
     mace_device: str | None = None
     torchani_device: str | None = None
+    chgnet_device: str | None = None
 
 
 @dataclass(frozen=True)
@@ -147,8 +148,8 @@ def _siesta_valence_electrons(atoms: Atoms, pseudos: dict[str, str]) -> int:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp"):
-        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, mopac, openmolcas, dalton, cfour, siesta, mace_off, torchani, or mace_mp.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet"):
+        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, mopac, openmolcas, dalton, cfour, siesta, mace_off, torchani, mace_mp, or chgnet.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -158,6 +159,15 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             raise ValueError(f"{name} must be an integer.")
     if config.multiplicity < 1 or config.nprocs < 1:
         raise ValueError("Multiplicity and nprocs must be positive.")
+    if config.engine == "chgnet":
+        if config.method.upper() != "CHGNET" or config.basis.lower() != "none":
+            raise ValueError("CHGNet requires method CHGNet and basis none.")
+        if config.charge != 0 or config.multiplicity != 1:
+            raise ValueError("CHGNet requires charge 0 and multiplicity 1 as placeholders.")
+        if config.chgnet_device not in (None, "cpu", "cuda"):
+            raise ValueError("chgnet_device must be cpu or cuda.")
+    elif config.chgnet_device is not None:
+        raise ValueError("CHGNet-specific options can only be used with the CHGNet engine.")
     if config.engine == "torchani":
         if config.method.upper() not in ("ANI-2X", "ANI2X") or config.basis.lower() != "none":
             raise ValueError("TorchANI requires method ANI-2x and basis none.")
@@ -446,9 +456,10 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
         raise ValueError("LAMMPS-specific options can only be used with the LAMMPS engine.")
     if len(atoms) == 0 or np.any(atoms.numbers <= 0):
         raise ValueError("A geometry with real atoms is required.")
-    if config.engine == "mace_mp" and atoms.constraints:
-        raise ValueError("MACE-MP requires unconstrained geometries.")
-    if config.engine != "mace_mp" and (atoms.constraints or atoms.pbc.any()):
+    if config.engine in ("mace_mp", "chgnet") and atoms.constraints:
+        name = "MACE-MP" if config.engine == "mace_mp" else "CHGNet"
+        raise ValueError(f"{name} requires unconstrained geometries.")
+    if config.engine not in ("mace_mp", "chgnet") and (atoms.constraints or atoms.pbc.any()):
         raise ValueError("Only non-periodic, unconstrained geometries are supported.")
     if not np.isfinite(atoms.positions).all():
         raise ValueError("Atomic coordinates must be finite.")
@@ -459,6 +470,12 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
         periodic_vectors = cell[atoms.pbc]
         if len(periodic_vectors) and np.linalg.matrix_rank(periodic_vectors) != len(periodic_vectors):
             raise ValueError("MACE-MP periodic cell vectors must be linearly independent.")
+    if config.engine == "chgnet":
+        if not atoms.pbc.all():
+            raise ValueError("CHGNet requires a fully periodic crystal.")
+        cell = np.asarray(atoms.cell)
+        if not np.isfinite(cell).all() or np.linalg.matrix_rank(cell) != 3:
+            raise ValueError("CHGNet requires finite, linearly independent cell vectors.")
     if config.engine == "lammps":
         if len(set(atoms.get_chemical_symbols())) != 1:
             raise ValueError("LAMMPS Lennard-Jones requires a single element.")
@@ -503,7 +520,7 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             cell = np.ptp(atoms.positions, axis=0) + 2 * float(vacuum)
         if not np.isfinite(cell).all():
             raise ValueError(f"{config.engine.upper()} cell dimensions must be finite.")
-    if config.engine not in ("lammps", "mace_mp"):
+    if config.engine not in ("lammps", "mace_mp", "chgnet"):
         electrons = int(atoms.numbers.sum()) - config.charge
         unpaired = config.multiplicity - 1
         if electrons < 0 or unpaired > electrons or (electrons - unpaired) % 2:
@@ -511,7 +528,7 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
     executable = shutil.which(config.executable)
     if executable is None:
         raise FileNotFoundError(f"Executable not found or not executable: {config.executable}")
-    if config.engine in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp"):
+    if config.engine in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp", "chgnet"):
         return Path(executable).absolute()
     if config.engine == "turbomole":
         define = Path(executable).absolute()
@@ -563,6 +580,8 @@ def _settings(config: SinglePointConfig) -> dict:
             del settings[name]
     if config.engine != "torchani":
         del settings["torchani_device"]
+    if config.engine != "chgnet":
+        del settings["chgnet_device"]
     return settings
 
 
@@ -1602,7 +1621,7 @@ def _run_python_engine(
     atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path
 ) -> _PythonEngineResult:
     engine = config.engine
-    if engine == "mace_mp":
+    if engine in ("mace_mp", "chgnet"):
         geometry = Atoms(numbers=atoms.numbers, positions=atoms.positions, cell=atoms.cell, pbc=atoms.pbc)
         write(output / "geometry.json", geometry, format="json")
     elif engine in ("mace_off", "torchani"):
@@ -1617,7 +1636,7 @@ def _run_python_engine(
     worker = Path(__file__).resolve().with_name(f"_{engine}_worker.py")
     worker_log = output / f"{engine}-worker.log"
     env = os.environ.copy()
-    if engine in ("gpaw", "mace_off", "torchani", "mace_mp"):
+    if engine in ("gpaw", "mace_off", "torchani", "mace_mp", "chgnet"):
         for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
             env[name] = str(config.nprocs)
     with worker_log.open("w") as log:
@@ -1631,11 +1650,11 @@ def _run_python_engine(
                 check=True,
             )
         except subprocess.CalledProcessError as exc:
-            engine_name = {"psi4": "Psi4", "pyscf": "PySCF", "gpaw": "GPAW", "mace_off": "MACE-OFF", "torchani": "TorchANI", "mace_mp": "MACE-MP"}[engine]
+            engine_name = {"psi4": "Psi4", "pyscf": "PySCF", "gpaw": "GPAW", "mace_off": "MACE-OFF", "torchani": "TorchANI", "mace_mp": "MACE-MP", "chgnet": "CHGNet"}[engine]
             raise RuntimeError(f"{engine_name} worker failed; inspect {worker_log}") from exc
     result = json.loads((output / f"{engine}-result.json").read_text())
-    model_sha256 = result.get("model_sha256") if engine in ("mace_off", "torchani", "mace_mp") else None
-    if engine in ("mace_off", "torchani", "mace_mp") and (
+    model_sha256 = result.get("model_sha256") if engine in ("mace_off", "torchani", "mace_mp", "chgnet") else None
+    if engine in ("mace_off", "torchani", "mace_mp", "chgnet") and (
         not isinstance(model_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", model_sha256)
     ):
         raise RuntimeError(f"{engine} did not report a valid model checksum; inspect {worker_log}")
@@ -1727,10 +1746,10 @@ def run_single_point(
     elif config.engine == "xtb":
         energy, xtb_version = _run_xtb(work, output, config, executable)
         log = output / "xtb.log"
-    elif config.engine in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp"):
+    elif config.engine in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp", "chgnet"):
         python_result = _run_python_engine(work, output, config, executable)
         energy = float(python_result["energy_ev"])
-        log = output / {"psi4": "calculation.dat", "pyscf": "pyscf.log", "gpaw": "gpaw.log", "mace_off": "mace_off-worker.log", "torchani": "torchani-worker.log", "mace_mp": "mace_mp-worker.log"}[config.engine]
+        log = output / {"psi4": "calculation.dat", "pyscf": "pyscf.log", "gpaw": "gpaw.log", "mace_off": "mace_off-worker.log", "torchani": "torchani-worker.log", "mace_mp": "mace_mp-worker.log", "chgnet": "chgnet-worker.log"}[config.engine]
     else:
         if config.engine == "gaussian":
             calc = Gaussian(
@@ -1785,7 +1804,7 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta"):
+    if config.engine not in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp", "chgnet", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta"):
         write(output / "geometry.xyz", atoms, format="xyz")
     metadata = output / "metadata.json"
     metadata_data = {
@@ -1800,6 +1819,9 @@ def run_single_point(
             metadata_data["mace_model_sha256"] = python_result["model_sha256"]
         if config.engine == "torchani":
             metadata_data["torchani_model_sha256"] = python_result["model_sha256"]
+        if config.engine == "chgnet":
+            metadata_data["chgnet_model"] = "0.3.0"
+            metadata_data["chgnet_model_sha256"] = python_result["model_sha256"]
     if xtb_version is not None:
         metadata_data["xtb_version"] = xtb_version
     if cp2k_version is not None:
