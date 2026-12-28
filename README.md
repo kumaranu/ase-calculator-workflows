@@ -9,6 +9,8 @@ MACE-MP and CHGNet provide machine-learned materials potentials. FAIR-Chem
 UMA provides machine-learned potentials for molecules and materials. OpenMM
 evaluates user-parameterized molecular mechanics systems. LAMMPS
 supports a classical Lennard-Jones model for single-element atomic clusters.
+An optional DFT-D4 dispersion correction is available for selected
+electronic-structure calculations.
 This is separate from the docking website and can be integrated later. Other
 calculators and workflows are not yet implemented.
 
@@ -74,6 +76,7 @@ ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_OFF_MO
 ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_MP_MODEL=/path/to/mace-mp.model python -m pytest
 ASE_WORKFLOWS_CHGNET_PYTHON=/path/to/chgnet-env/bin/python python -m pytest
 ASE_WORKFLOWS_UMA_PYTHON=/path/to/uma-env/bin/python ASE_WORKFLOWS_UMA_MODEL=/path/to/uma.pt python -m pytest
+ASE_WORKFLOWS_DFTD4_PYTHON=/path/to/env-with-pyscf-and-dftd4/bin/python python -m pytest
 ASE_WORKFLOWS_OPENMM_PYTHON=/path/to/openmm-env/bin/python python -m pytest
 ASE_WORKFLOWS_TORCHANI_PYTHON=/path/to/torchani-env/bin/python python -m pytest
 ASE_WORKFLOWS_LAMMPS_EXECUTABLE=/path/to/lmp python -m pytest
@@ -595,6 +598,31 @@ thread count. It currently supports HF, PBE, and B3LYP, using restricted
 references for singlets and unrestricted references for higher multiplicities.
 Initial atomic magnetic moments are not used to select the spin state.
 
+For an optional [DFT-D4](https://dftd4.readthedocs.io/) dispersion
+correction, install `dftd4` and ASE in a Python environment and pass that
+interpreter with `--dftd4-python`. For example:
+
+```bash
+ase-single-point --geometry water.xyz --output water-pbe-d4 \
+  --engine pyscf --executable /path/to/pyscf-env/bin/python \
+  --method PBE --basis def2-SVP --charge 0 --multiplicity 1 \
+  --dftd4-python /path/to/dftd4-env/bin/python
+```
+
+The correction is supported for nonperiodic Gaussian, ORCA, NWChem, Psi4,
+and PySCF calculations using uncorrected HF, PBE, or B3LYP. It is not a
+standalone total-energy method. Other engines and methods are rejected to
+avoid applying D4 to incompatible or already dispersion-corrected models.
+Ensure the base engine's configuration does not add a dispersion correction
+itself; this workflow cannot detect all external engine defaults. D4 uses
+the total `--charge`, not input per-atom charges, and its default D4 damping
+parameters including the three-body term. The correction is evaluated at
+the input geometry, after the base calculation succeeds; no density
+relaxation or forces are returned. The interpreter may differ from the
+base engine's interpreter. `--nprocs` sets its thread environment. Validate
+the choice of method and damping parameters for the intended system.
+The PySCF integration was tested with PySCF 2.15.1 and dftd4 4.3.1.
+
 xTB supports GFN0-xTB, GFN1-xTB, and GFN2-xTB; use `--basis none` because
 there is no separately selected basis set. `nprocs` controls its parallel
 setting and thread environment. Multiplicity minus one is passed as `--uhf`,
@@ -750,6 +778,10 @@ checksum of the System XML bytes used. The System XML is not copied.
 UMA writes `geometry.json`, `uma-input.json`, `uma-result.json`, and
 `uma-worker.log`; metadata records the FAIR-Chem version and checkpoint
 SHA-256. The checkpoint is not copied.
+When DFT-D4 is enabled, `dftd4-input.json`, `dftd4-result.json`, and
+`dftd4-worker.log` contain its settings and result. Metadata records the
+separate base and D4 energies, D4 package version, and resolved interpreter.
+The top-level energy is their sum.
 TorchANI writes `torchani-input.json`, `torchani-result.json`, and
 `torchani-worker.log`; metadata records the TorchANI version and a SHA-256
 fingerprint of the loaded model state (tensor names, types, shapes, and data).
@@ -843,6 +875,9 @@ For OpenMM, set `engine="openmm"`, `method="OpenMM"`, `basis="none"`, and
 For UMA, set `engine="uma"`, `method="UMA"`, `basis="none"`,
 `uma_model_path` to a trusted checkpoint, and `uma_task` to the desired task.
 Optionally set `uma_device` to `"cpu"` or `"cuda"`.
+
+To apply DFT-D4 to a supported base calculation, set `dftd4_python` to the
+interpreter containing ASE and dftd4.
 
 For ANI-2x, set `engine="torchani"`, `method="ANI-2x"`, and `basis="none"`.
 Optionally set `torchani_device` to `"cpu"` or `"cuda"`.

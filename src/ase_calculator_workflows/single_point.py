@@ -81,6 +81,7 @@ class SinglePointConfig:
     uma_model_path: str | None = None
     uma_task: str | None = None
     uma_device: str | None = None
+    dftd4_python: str | None = None
 
 
 @dataclass(frozen=True)
@@ -164,6 +165,13 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             raise ValueError(f"{name} must be an integer.")
     if config.multiplicity < 1 or config.nprocs < 1:
         raise ValueError("Multiplicity and nprocs must be positive.")
+    if config.dftd4_python is not None:
+        if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf"):
+            raise ValueError("DFT-D4 is supported only with Gaussian, ORCA, NWChem, Psi4, or PySCF.")
+        if config.method.upper() not in ("HF", "PBE", "B3LYP"):
+            raise ValueError("DFT-D4 requires an uncorrected HF, PBE, or B3LYP base method.")
+        if not isinstance(config.dftd4_python, str) or not shutil.which(config.dftd4_python):
+            raise FileNotFoundError(f"DFT-D4 Python interpreter not found or not executable: {config.dftd4_python}")
     if config.engine == "uma":
         if config.method.upper() != "UMA" or config.basis.lower() != "none":
             raise ValueError("UMA requires method UMA and basis none.")
@@ -652,6 +660,8 @@ def _settings(config: SinglePointConfig) -> dict:
     if config.engine != "uma":
         for name in ("uma_model_path", "uma_task", "uma_device"):
             del settings[name]
+    if config.dftd4_python is None:
+        del settings["dftd4_python"]
     return settings
 
 
@@ -1694,7 +1704,7 @@ def _run_python_engine(
     if engine in ("mace_mp", "chgnet", "openmm", "uma"):
         geometry = Atoms(numbers=atoms.numbers, positions=atoms.positions, cell=atoms.cell, pbc=atoms.pbc)
         write(output / "geometry.json", geometry, format="json")
-    elif engine in ("mace_off", "torchani"):
+    elif engine in ("mace_off", "torchani") or config.dftd4_python is not None:
         write(output / "geometry.xyz", atoms, format="xyz", fmt="% .17g")
     else:
         write(output / "geometry.xyz", atoms, format="xyz")
@@ -1741,6 +1751,39 @@ def _run_python_engine(
         "engine_version": result[f"{engine}_version"],
         "model_sha256": model_sha256,
     }
+
+
+def _run_dftd4(output: Path, config: SinglePointConfig) -> tuple[float, str, str]:
+    assert config.dftd4_python is not None
+    executable = shutil.which(config.dftd4_python)
+    if executable is None:
+        raise FileNotFoundError(f"DFT-D4 Python interpreter not found: {config.dftd4_python}")
+    executable = str(Path(executable).absolute())
+    settings = {"method": config.method.lower(), "charge": config.charge}
+    (output / "dftd4-input.json").write_text(json.dumps(settings, indent=2) + "\n")
+    worker = Path(__file__).resolve().with_name("_dftd4_worker.py")
+    worker_log = output / "dftd4-worker.log"
+    env = os.environ.copy()
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        env[name] = str(config.nprocs)
+    with worker_log.open("w") as log:
+        try:
+            subprocess.run([executable, str(worker), str(output)], cwd=output, env=env,
+                           stdout=log, stderr=subprocess.STDOUT, check=True)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"DFT-D4 worker failed; inspect {worker_log}") from exc
+    result_path = output / "dftd4-result.json"
+    try:
+        result = json.loads(result_path.read_text())
+        energy = result["energy_ev"]
+        engine_version = result["dftd4_version"]
+        if (isinstance(energy, bool) or not isinstance(energy, (int, float))
+                or not math.isfinite(energy) or not isinstance(engine_version, str)
+                or not engine_version.strip()):
+            raise ValueError("Invalid DFT-D4 result.")
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise RuntimeError(f"Invalid DFT-D4 result; inspect {worker_log}") from exc
+    return float(energy), engine_version, executable
 
 
 def run_single_point(
@@ -1882,7 +1925,17 @@ def run_single_point(
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
     if config.engine not in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta"):
-        write(output / "geometry.xyz", atoms, format="xyz")
+        if config.dftd4_python is not None:
+            write(output / "geometry.xyz", atoms, format="xyz", fmt="% .17g")
+        else:
+            write(output / "geometry.xyz", atoms, format="xyz")
+    base_energy = energy
+    dftd4_result = None
+    if config.dftd4_python is not None:
+        dftd4_result = _run_dftd4(output, config)
+        energy += dftd4_result[0]
+        if not math.isfinite(energy):
+            raise RuntimeError("The DFT-D4 corrected energy is not finite.")
     metadata = output / "metadata.json"
     metadata_data = {
         "energy_ev": energy,
@@ -1890,6 +1943,11 @@ def run_single_point(
         "resolved_executable": str(executable),
         "ase_version": python_result["ase_version"] if python_result is not None else version("ase"),
     }
+    if dftd4_result is not None:
+        metadata_data["base_energy_ev"] = base_energy
+        metadata_data["dftd4_energy_ev"] = dftd4_result[0]
+        metadata_data["dftd4_version"] = dftd4_result[1]
+        metadata_data["dftd4_resolved_python"] = dftd4_result[2]
     if python_result is not None:
         metadata_data[f"{config.engine}_version"] = python_result["engine_version"]
         if config.engine in ("mace_off", "mace_mp"):
