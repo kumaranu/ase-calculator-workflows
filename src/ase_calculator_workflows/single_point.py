@@ -78,6 +78,9 @@ class SinglePointConfig:
     chgnet_device: str | None = None
     openmm_system_path: str | None = None
     openmm_platform: str | None = None
+    uma_model_path: str | None = None
+    uma_task: str | None = None
+    uma_device: str | None = None
 
 
 @dataclass(frozen=True)
@@ -150,8 +153,8 @@ def _siesta_valence_electrons(atoms: Atoms, pseudos: dict[str, str]) -> int:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet", "openmm"):
-        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, mopac, openmolcas, dalton, cfour, siesta, mace_off, torchani, mace_mp, chgnet, or openmm.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma"):
+        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, mopac, openmolcas, dalton, cfour, siesta, mace_off, torchani, mace_mp, chgnet, openmm, or uma.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -161,6 +164,28 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             raise ValueError(f"{name} must be an integer.")
     if config.multiplicity < 1 or config.nprocs < 1:
         raise ValueError("Multiplicity and nprocs must be positive.")
+    if config.engine == "uma":
+        if config.method.upper() != "UMA" or config.basis.lower() != "none":
+            raise ValueError("UMA requires method UMA and basis none.")
+        if config.uma_task not in ("omol", "omat", "oc20", "oc22", "oc25", "odac", "omc"):
+            raise ValueError("UMA requires a supported task: omol, omat, oc20, oc22, oc25, odac, or omc.")
+        if config.uma_task == "omol":
+            if not -100 <= config.charge <= 100 or config.multiplicity > 100:
+                raise ValueError("UMA omol charge must be between -100 and 100 and multiplicity at most 100.")
+        elif config.charge != 0 or config.multiplicity != 1:
+            raise ValueError("UMA non-omol tasks require charge 0 and multiplicity 1 as placeholders.")
+        if config.uma_device not in (None, "cpu", "cuda"):
+            raise ValueError("uma_device must be cpu or cuda.")
+        if not isinstance(config.uma_model_path, str) or not Path(config.uma_model_path).is_file():
+            raise ValueError("UMA requires a local checkpoint file.")
+        try:
+            with Path(config.uma_model_path).open("rb") as model_file:
+                if not model_file.read(1):
+                    raise ValueError("UMA requires a nonempty checkpoint file.")
+        except OSError as exc:
+            raise ValueError("UMA requires a readable checkpoint file.") from exc
+    elif any(value is not None for value in (config.uma_model_path, config.uma_task, config.uma_device)):
+        raise ValueError("UMA-specific options can only be used with the UMA engine.")
     if config.engine == "openmm":
         if config.method.upper() != "OPENMM" or config.basis.lower() != "none":
             raise ValueError("OpenMM requires method OpenMM and basis none.")
@@ -477,10 +502,10 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
         raise ValueError("LAMMPS-specific options can only be used with the LAMMPS engine.")
     if len(atoms) == 0 or np.any(atoms.numbers <= 0):
         raise ValueError("A geometry with real atoms is required.")
-    if config.engine in ("mace_mp", "chgnet", "openmm") and atoms.constraints:
-        name = {"mace_mp": "MACE-MP", "chgnet": "CHGNet", "openmm": "OpenMM"}[config.engine]
+    if config.engine in ("mace_mp", "chgnet", "openmm", "uma") and atoms.constraints:
+        name = {"mace_mp": "MACE-MP", "chgnet": "CHGNet", "openmm": "OpenMM", "uma": "UMA"}[config.engine]
         raise ValueError(f"{name} requires unconstrained geometries.")
-    if config.engine not in ("mace_mp", "chgnet", "openmm") and (atoms.constraints or atoms.pbc.any()):
+    if config.engine not in ("mace_mp", "chgnet", "openmm", "uma") and (atoms.constraints or atoms.pbc.any()):
         raise ValueError("Only non-periodic, unconstrained geometries are supported.")
     if not np.isfinite(atoms.positions).all():
         raise ValueError("Atomic coordinates must be finite.")
@@ -497,6 +522,10 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
         cell = np.asarray(atoms.cell)
         if not np.isfinite(cell).all() or np.linalg.matrix_rank(cell) != 3:
             raise ValueError("CHGNet requires finite, linearly independent cell vectors.")
+    if config.engine == "uma":
+        cell = np.asarray(atoms.cell)
+        if not np.isfinite(cell).all() or (atoms.pbc.any() and np.linalg.matrix_rank(cell) != 3):
+            raise ValueError("UMA requires finite cell vectors and a full-rank cell for periodic structures.")
     if config.engine == "openmm":
         cell = np.asarray(atoms.cell)
         if not np.isfinite(cell).all():
@@ -555,7 +584,7 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             cell = np.ptp(atoms.positions, axis=0) + 2 * float(vacuum)
         if not np.isfinite(cell).all():
             raise ValueError(f"{config.engine.upper()} cell dimensions must be finite.")
-    if config.engine not in ("lammps", "mace_mp", "chgnet", "openmm"):
+    if config.engine not in ("lammps", "mace_mp", "chgnet", "openmm") and (config.engine != "uma" or config.uma_task == "omol"):
         electrons = int(atoms.numbers.sum()) - config.charge
         unpaired = config.multiplicity - 1
         if electrons < 0 or unpaired > electrons or (electrons - unpaired) % 2:
@@ -563,7 +592,7 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
     executable = shutil.which(config.executable)
     if executable is None:
         raise FileNotFoundError(f"Executable not found or not executable: {config.executable}")
-    if config.engine in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp", "chgnet", "openmm"):
+    if config.engine in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma"):
         return Path(executable).absolute()
     if config.engine == "turbomole":
         define = Path(executable).absolute()
@@ -619,6 +648,9 @@ def _settings(config: SinglePointConfig) -> dict:
         del settings["chgnet_device"]
     if config.engine != "openmm":
         for name in ("openmm_system_path", "openmm_platform"):
+            del settings[name]
+    if config.engine != "uma":
+        for name in ("uma_model_path", "uma_task", "uma_device"):
             del settings[name]
     return settings
 
@@ -1659,7 +1691,7 @@ def _run_python_engine(
     atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path
 ) -> _PythonEngineResult:
     engine = config.engine
-    if engine in ("mace_mp", "chgnet", "openmm"):
+    if engine in ("mace_mp", "chgnet", "openmm", "uma"):
         geometry = Atoms(numbers=atoms.numbers, positions=atoms.positions, cell=atoms.cell, pbc=atoms.pbc)
         write(output / "geometry.json", geometry, format="json")
     elif engine in ("mace_off", "torchani"):
@@ -1673,11 +1705,14 @@ def _run_python_engine(
     if engine == "openmm":
         assert config.openmm_system_path is not None
         settings["openmm_system_path"] = str(Path(config.openmm_system_path).resolve())
+    if engine == "uma":
+        assert config.uma_model_path is not None
+        settings["uma_model_path"] = str(Path(config.uma_model_path).resolve())
     (output / f"{engine}-input.json").write_text(json.dumps(settings, indent=2) + "\n")
     worker = Path(__file__).resolve().with_name(f"_{engine}_worker.py")
     worker_log = output / f"{engine}-worker.log"
     env = os.environ.copy()
-    if engine in ("gpaw", "mace_off", "torchani", "mace_mp", "chgnet"):
+    if engine in ("gpaw", "mace_off", "torchani", "mace_mp", "chgnet", "uma"):
         for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
             env[name] = str(config.nprocs)
     with worker_log.open("w") as log:
@@ -1691,11 +1726,11 @@ def _run_python_engine(
                 check=True,
             )
         except subprocess.CalledProcessError as exc:
-            engine_name = {"psi4": "Psi4", "pyscf": "PySCF", "gpaw": "GPAW", "mace_off": "MACE-OFF", "torchani": "TorchANI", "mace_mp": "MACE-MP", "chgnet": "CHGNet", "openmm": "OpenMM"}[engine]
+            engine_name = {"psi4": "Psi4", "pyscf": "PySCF", "gpaw": "GPAW", "mace_off": "MACE-OFF", "torchani": "TorchANI", "mace_mp": "MACE-MP", "chgnet": "CHGNet", "openmm": "OpenMM", "uma": "UMA"}[engine]
             raise RuntimeError(f"{engine_name} worker failed; inspect {worker_log}") from exc
     result = json.loads((output / f"{engine}-result.json").read_text())
-    model_sha256 = result.get("model_sha256") if engine in ("mace_off", "torchani", "mace_mp", "chgnet", "openmm") else None
-    if engine in ("mace_off", "torchani", "mace_mp", "chgnet", "openmm") and (
+    model_sha256 = result.get("model_sha256") if engine in ("mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma") else None
+    if engine in ("mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma") and (
         not isinstance(model_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", model_sha256)
     ):
         source = "System" if engine == "openmm" else "model"
@@ -1788,10 +1823,10 @@ def run_single_point(
     elif config.engine == "xtb":
         energy, xtb_version = _run_xtb(work, output, config, executable)
         log = output / "xtb.log"
-    elif config.engine in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp", "chgnet", "openmm"):
+    elif config.engine in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma"):
         python_result = _run_python_engine(work, output, config, executable)
         energy = float(python_result["energy_ev"])
-        log = output / {"psi4": "calculation.dat", "pyscf": "pyscf.log", "gpaw": "gpaw.log", "mace_off": "mace_off-worker.log", "torchani": "torchani-worker.log", "mace_mp": "mace_mp-worker.log", "chgnet": "chgnet-worker.log", "openmm": "openmm-worker.log"}[config.engine]
+        log = output / {"psi4": "calculation.dat", "pyscf": "pyscf.log", "gpaw": "gpaw.log", "mace_off": "mace_off-worker.log", "torchani": "torchani-worker.log", "mace_mp": "mace_mp-worker.log", "chgnet": "chgnet-worker.log", "openmm": "openmm-worker.log", "uma": "uma-worker.log"}[config.engine]
     else:
         if config.engine == "gaussian":
             calc = Gaussian(
@@ -1846,7 +1881,7 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta"):
+    if config.engine not in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta"):
         write(output / "geometry.xyz", atoms, format="xyz")
     metadata = output / "metadata.json"
     metadata_data = {
@@ -1866,6 +1901,8 @@ def run_single_point(
             metadata_data["chgnet_model_sha256"] = python_result["model_sha256"]
         if config.engine == "openmm":
             metadata_data["openmm_system_sha256"] = python_result["model_sha256"]
+        if config.engine == "uma":
+            metadata_data["uma_model_sha256"] = python_result["model_sha256"]
     if xtb_version is not None:
         metadata_data["xtb_version"] = xtb_version
     if cp2k_version is not None:
