@@ -1,6 +1,5 @@
 """Run the pretrained ANI-2x ensemble in an isolated Python process."""
 
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -11,6 +10,8 @@ from ase.io import read
 import torch
 import torchani
 
+from _model_state import model_fingerprint
+
 
 def main(output: Path) -> None:
     settings = json.loads((output / "torchani-input.json").read_text())
@@ -18,11 +19,7 @@ def main(output: Path) -> None:
     model = torchani.models.ANI2x(periodic_table_index=True).to(
         settings["torchani_device"] or "cpu"
     ).double()
-    digest = hashlib.sha256()
-    for name, value in sorted(model.state_dict().items()):
-        array = value.detach().cpu().contiguous().numpy()
-        digest.update(f"{name}\0{array.dtype}\0{array.shape}\0".encode())
-        digest.update(array.tobytes())
+    fingerprint = model_fingerprint(model)
     atoms = read(output / "geometry.xyz")
     atoms.calc = model.ase()
     energy = float(atoms.get_potential_energy())
@@ -32,7 +29,7 @@ def main(output: Path) -> None:
         "energy_ev": energy,
         "ase_version": ase.__version__,
         "torchani_version": torchani.__version__,
-        "model_sha256": digest.hexdigest(),
+        "model_sha256": fingerprint,
     }, indent=2, allow_nan=False) + "\n")
 
 

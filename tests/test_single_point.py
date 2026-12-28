@@ -3213,6 +3213,200 @@ print(json.dumps({"energy": atoms.get_potential_energy()}))
     assert result.energy_ev == pytest.approx(json.loads(process.stdout.splitlines()[-1])["energy"], abs=1e-10)
 
 
+@pytest.fixture
+def fake_chgnet(tmp_path, monkeypatch):
+    package = tmp_path / "chgnet"
+    (package / "model").mkdir(parents=True)
+    (package / "__init__.py").write_text('__version__ = "test-chgnet"\n')
+    (package / "model" / "__init__.py").write_text("")
+    (package / "model" / "model.py").write_text("""\
+import os
+import numpy as np
+
+class Tensor:
+    def detach(self): return self
+    def cpu(self): return self
+    def contiguous(self): return self
+    def numpy(self): return np.array([int(os.environ.get("FAKE_CHGNET_STATE", "1"))], dtype=np.float32)
+
+class CHGNet:
+    @classmethod
+    def load(cls, model_name, use_device, verbose):
+        model = cls()
+        model.name, model.device, model.verbose = model_name, use_device, verbose
+        model.version = os.environ.get("FAKE_CHGNET_VERSION", model_name)
+        return model
+    def state_dict(self): return {"weights": Tensor()}
+""")
+    (package / "model" / "dynamics.py").write_text("""\
+import json
+import os
+from pathlib import Path
+from ase.calculators.calculator import Calculator, all_changes
+
+class CHGNetCalculator(Calculator):
+    implemented_properties = ["energy"]
+    def __init__(self, model, use_device, on_isolated_atoms):
+        super().__init__()
+        self.model, self.device, self.isolated = model, use_device, on_isolated_atoms
+    def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        if os.environ.get("FAKE_CHGNET_FAILURE"):
+            raise RuntimeError("simulated CHGNet failure")
+        Path("chgnet-recorded.json").write_text(json.dumps({
+            "model": self.model.name, "model_device": self.model.device,
+            "verbose": self.model.verbose, "device": self.device, "isolated": self.isolated,
+            "threads": os.environ["FAKE_TORCH_THREADS"],
+            "environment": [os.environ.get(name) for name in
+                            ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
+            "symbols": atoms.get_chemical_symbols(), "positions": atoms.positions.tolist(),
+            "cell": atoms.cell.array.tolist(), "pbc": atoms.pbc.tolist(),
+            "charges": atoms.get_initial_charges().tolist(),
+            "magmoms": atoms.get_initial_magnetic_moments().tolist(),
+        }))
+        self.results["energy"] = float(os.environ.get("FAKE_CHGNET_ENERGY", "-5.25"))
+""")
+    (tmp_path / "torch.py").write_text("""\
+import os
+def set_num_threads(count):
+    os.environ["FAKE_TORCH_THREADS"] = str(count)
+""")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path), prepend=os.pathsep)
+
+
+def chgnet_config(program, **overrides):
+    values = dict(method="CHGNet", basis="none")
+    values.update(overrides)
+    return config("chgnet", program, **values)
+
+
+@pytest.mark.parametrize("device", [None, "cpu", "cuda"])
+def test_chgnet_worker(tmp_path, fake_chgnet, monkeypatch, device):
+    atoms = Atoms("Na", positions=[[0.123456789012345, 0.4, 0.6]],
+                  cell=[[3.123456789012345, 0.1, 0], [0, 3.5, 0.2], [0, 0, 4]], pbc=True)
+    atoms.set_initial_charges([0.3])
+    atoms.set_initial_magnetic_moments([2])
+    monkeypatch.setenv("OMP_NUM_THREADS", "97")
+    result = run_single_point(atoms, tmp_path / "run with spaces",
+                              chgnet_config(sys.executable, chgnet_device=device))
+    recorded = json.loads((result.output_dir / "chgnet-recorded.json").read_text())
+    assert recorded["model"] == "0.3.0" and recorded["verbose"] is False
+    assert recorded["device"] == recorded["model_device"] == (device or "cpu")
+    assert recorded["isolated"] == "error"
+    assert recorded["threads"] == "2" and recorded["environment"] == ["2"] * 3
+    assert os.environ["OMP_NUM_THREADS"] == "97"
+    assert recorded["symbols"] == ["Na"] and recorded["pbc"] == [True] * 3
+    assert recorded["positions"] == pytest.approx(atoms.positions, rel=0, abs=1e-15)
+    assert recorded["cell"] == pytest.approx(atoms.cell.array, rel=0, abs=1e-15)
+    assert recorded["charges"] == [0] and recorded["magmoms"] == [0]
+    assert atoms.get_initial_charges() == pytest.approx([0.3])
+    assert atoms.get_initial_magnetic_moments() == pytest.approx([2])
+    assert atoms.calc is None and result.energy_ev == pytest.approx(-5.25)
+    metadata = json.loads(result.metadata.read_text())
+    assert metadata["chgnet_version"] == "test-chgnet" and metadata["chgnet_model"] == "0.3.0"
+    assert re.fullmatch(r"[0-9a-f]{64}", metadata["chgnet_model_sha256"])
+
+
+def test_chgnet_fingerprint(tmp_path, fake_chgnet, monkeypatch):
+    atoms = Atoms("Na", cell=[3, 3, 3], pbc=True)
+    first = run_single_point(atoms, tmp_path / "first", chgnet_config(sys.executable))
+    monkeypatch.setenv("FAKE_CHGNET_STATE", "2")
+    second = run_single_point(atoms, tmp_path / "second", chgnet_config(sys.executable))
+    assert json.loads(first.metadata.read_text())["chgnet_model_sha256"] != \
+        json.loads(second.metadata.read_text())["chgnet_model_sha256"]
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "MACE-MP"}, {"basis": "STO-3G"}, {"charge": 1}, {"multiplicity": 3},
+    {"chgnet_device": "gpu"},
+])
+def test_chgnet_invalid_settings(tmp_path, overrides):
+    atoms = Atoms("Na", cell=[3, 3, 3], pbc=True)
+    with pytest.raises(ValueError):
+        run_single_point(atoms, tmp_path / "run", chgnet_config(sys.executable, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+def test_chgnet_invalid_geometries(tmp_path):
+    from ase.constraints import FixAtoms
+
+    atoms = Atoms("Na", cell=[3, 3, 3], pbc=True)
+    output = tmp_path / "run"
+    atoms.pbc = [True, True, False]
+    with pytest.raises(ValueError, match="fully periodic"):
+        run_single_point(atoms, output, chgnet_config(sys.executable))
+    atoms.pbc = False
+    with pytest.raises(ValueError, match="fully periodic"):
+        run_single_point(atoms, output, chgnet_config(sys.executable))
+    atoms.pbc = True
+    atoms.cell[2] = atoms.cell[1]
+    with pytest.raises(ValueError, match="linearly independent"):
+        run_single_point(atoms, output, chgnet_config(sys.executable))
+    atoms.cell[0, 0] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        run_single_point(atoms, output, chgnet_config(sys.executable))
+    atoms.set_constraint(FixAtoms(indices=[0]))
+    with pytest.raises(ValueError, match="unconstrained"):
+        run_single_point(atoms, output, chgnet_config(sys.executable))
+    with pytest.raises(ValueError, match="CHGNet-specific"):
+        run_single_point(Atoms("H2"), output, config("pyscf", sys.executable, chgnet_device="cpu"))
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("variable,value,message", [
+    ("FAKE_CHGNET_FAILURE", "1", "simulated CHGNet failure"),
+    ("FAKE_CHGNET_ENERGY", "nan", "finite energy"),
+    ("FAKE_CHGNET_VERSION", "other", "Unexpected CHGNet model version"),
+])
+def test_chgnet_failure(tmp_path, fake_chgnet, monkeypatch, variable, value, message):
+    monkeypatch.setenv(variable, value)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="CHGNet worker failed"):
+        run_single_point(Atoms("Na", cell=[3, 3, 3], pbc=True), output, chgnet_config(sys.executable))
+    assert message in (output / "chgnet-worker.log").read_text()
+    assert not (output / "metadata.json").exists()
+
+
+def test_chgnet_cli(tmp_path, fake_chgnet, capsys):
+    structure = tmp_path / "sodium.extxyz"
+    write(structure, Atoms("Na", cell=[3, 3, 3], pbc=True))
+    assert main(["--geometry", str(structure), "--output", str(tmp_path / "run"),
+                 "--engine", "chgnet", "--executable", sys.executable, "--method", "CHGNet",
+                 "--basis", "none", "--charge", "0", "--multiplicity", "1"]) == 0
+    assert "Energy:" in capsys.readouterr().out
+    assert json.loads((tmp_path / "run" / "chgnet-recorded.json").read_text())["pbc"] == [True] * 3
+
+
+@pytest.mark.parametrize("symbols,positions", [
+    ("Si2", [[0, 0, 0], [1.3575, 1.3575, 1.3575]]),
+    ("LiFeO2", [[0, 0, 0], [2, 2, 2], [1, 1, 1], [3, 3, 3]]),
+])
+def test_installed_chgnet_matches_direct_calculation(tmp_path, symbols, positions):
+    python = os.environ.get("ASE_WORKFLOWS_CHGNET_PYTHON")
+    if not python:
+        pytest.skip("Set ASE_WORKFLOWS_CHGNET_PYTHON to a Python with CHGNet and ASE")
+    atoms = Atoms(symbols, positions=positions, cell=[5.43] * 3, pbc=True)
+    result = run_single_point(atoms, tmp_path / "run", chgnet_config(python, nprocs=1))
+    direct = """
+import json
+from ase import Atoms
+from chgnet.model.model import CHGNet
+from pymatgen.io.ase import AseAtomsAdaptor
+import torch
+torch.set_num_threads(1)
+atoms = Atoms(SYMBOLS, positions=POSITIONS, cell=[5.43] * 3, pbc=True)
+model = CHGNet.load(model_name="0.3.0")
+prediction = model.predict_structure(AseAtomsAdaptor.get_structure(atoms), task="e")
+print(json.dumps({"energy": float(prediction["e"]) * len(atoms)}))
+""".replace("SYMBOLS", repr(symbols)).replace("POSITIONS", repr(positions))
+    env = os.environ.copy()
+    env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1",
+               CHGNET_DEVICE="cpu")
+    process = subprocess.run([python, "-c", direct], cwd=tmp_path, env=env, text=True,
+                             capture_output=True, check=True)
+    assert result.energy_ev == pytest.approx(json.loads(process.stdout.splitlines()[-1])["energy"], abs=1e-6)
+
+
 def gpaw_config(program, **overrides):
     values = dict(method="PBE", basis="grid", gpaw_vacuum=6.0, gpaw_grid_spacing=0.2)
     values.update(overrides)
