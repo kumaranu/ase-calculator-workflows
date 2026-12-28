@@ -6,8 +6,8 @@ PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
 Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and Molpro.
 MACE-OFF23, TorchANI's ANI-2x, and AIMNet2 provide machine-learned molecular potentials;
 MACE-MP, CHGNet, and MatGL/M3GNet provide machine-learned materials potentials. FAIR-Chem
-UMA provides machine-learned potentials for molecules and materials. OpenMM and
-experimental GROMACS support evaluate user-parameterized molecular mechanics systems. NequIP and DeePMD-kit
+UMA provides machine-learned potentials for molecules and materials. OpenMM,
+AMBER, and experimental GROMACS support evaluate user-parameterized molecular mechanics systems. NequIP and DeePMD-kit
 run user-supplied machine-learned potentials. LAMMPS
 supports a classical Lennard-Jones model for single-element atomic clusters.
 An optional DFT-D4 dispersion correction is available for selected
@@ -50,7 +50,8 @@ through 3.2.x, ASE, a compatible backend, and a local model. AIMNet2 requires
 Python 3.11 or later with `aimnet` 0.2.6 through 0.2.x and ASE, and an
 official local model. OpenMM
 requires an interpreter with `openmm` and ASE installed, plus a serialized
-OpenMM System.
+OpenMM System. AMBER requires an interpreter with AmberTools `sander`,
+ParmEd, and ASE, plus a prepared AMBER topology.
 Tests normally use simulated engines.
 GitHub Actions runs these tests on Python 3.10 through 3.14; tests requiring
 installed calculator engines are skipped in CI.
@@ -93,6 +94,7 @@ ASE_WORKFLOWS_OPENMM_PYTHON=/path/to/openmm-env/bin/python python -m pytest
 ASE_WORKFLOWS_TORCHANI_PYTHON=/path/to/torchani-env/bin/python python -m pytest
 ASE_WORKFLOWS_LAMMPS_EXECUTABLE=/path/to/lmp python -m pytest
 ASE_WORKFLOWS_GROMACS_EXECUTABLE=/path/to/gmx python -m pytest
+AMBERHOME=/path/to/amber ASE_WORKFLOWS_AMBER_PYTHON=/path/to/amber/bin/python python -m pytest
 ```
 
 For the Quantum ESPRESSO integration tests, the UPF directory must contain
@@ -742,6 +744,34 @@ No dynamics, minimization, forces, or stress are exposed. Validate the
 parameterized System and results independently. The CPU and Reference
 platforms were tested with OpenMM 8.2.
 
+AMBER support evaluates a prepared standard AMBER topology using the
+AmberTools `sander` Python API, not an electronic-structure calculation.
+Install AmberTools with its Python `sander` module, ParmEd, and ASE in the
+interpreter passed as `--executable`, and prepare a topology separately
+with tools such as `tleap`:
+
+```bash
+ase-single-point --geometry prepared.xyz --output amber-energy \
+  --engine amber --executable /path/to/amber/bin/python \
+  --method AMBER --basis none --charge 0 --multiplicity 1 \
+  --amber-topology-path system.prmtop --nprocs 1
+```
+
+Only nonperiodic, unconstrained gas-phase geometries and nonperiodic standard
+AMBER topologies are supported. Virtual sites, massless particles, CHAMBER and
+AMOEBA topologies are rejected. The supplied geometry must have the **same
+atoms in the same order** as the topology. Particle count and available
+atomic-number entries are checked, but matching elements do not guarantee
+matching identities or force-field assignments. The caller must validate the
+topology and its parameters. Basis, charge, and multiplicity are placeholders;
+charges and parameters come from the topology. A 1000 Angstrom nonbonded
+cutoff is used, and the geometry's bounding-box diagonal must be smaller.
+No implicit solvent, dynamics, minimization, forces, or stress are exposed.
+The energy is converted from kcal/mol to eV. Output includes a topology
+snapshot, geometry, worker log, and metadata recording the topology SHA-256
+and Python `sander` distribution version (not necessarily the AmberTools
+release number). A real water-pair calculation was tested with AmberTools 26.
+
 GROMACS support is **experimental** and evaluates a prepared molecular
 mechanics system rather than generating a force field or running dynamics.
 Prepare a trusted `.tpr` separately with `gmx grompp`, and provide it alongside
@@ -1130,6 +1160,9 @@ For OpenMM, set `engine="openmm"`, `method="OpenMM"`, `basis="none"`, and
 
 For GROMACS, set `engine="gromacs"`, `method="GROMACS"`, `basis="none"`,
 and `gromacs_tpr_path` to a prepared TPR; see the experimental limitations above.
+
+For AMBER, set `engine="amber"`, `method="AMBER"`, `basis="none"`, and
+`amber_topology_path` to a prepared nonperiodic topology.
 
 For UMA, set `engine="uma"`, `method="UMA"`, `basis="none"`,
 `uma_model_path` to a trusted checkpoint, and `uma_task` to the desired task.
