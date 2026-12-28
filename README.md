@@ -5,7 +5,8 @@ geometries. The electronic-structure engines are Gaussian, ORCA, NWChem, Psi4,
 PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
 Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, and SIESTA.
 MACE-OFF23 and TorchANI's ANI-2x provide machine-learned molecular potentials;
-MACE-MP and CHGNet provide machine-learned materials potentials. OpenMM
+MACE-MP and CHGNet provide machine-learned materials potentials. FAIR-Chem
+UMA provides machine-learned potentials for molecules and materials. OpenMM
 evaluates user-parameterized molecular mechanics systems. LAMMPS
 supports a classical Lennard-Jones model for single-element atomic clusters.
 This is separate from the docking website and can be integrated later. Other
@@ -37,7 +38,8 @@ Python interpreter with ASE and the chosen engine installed; for Psi4 this
 is not the Psi4 command-line executable. MACE-OFF and MACE-MP require a Python
 interpreter with ASE and `mace-torch` installed and a separate local model
 checkpoint. TorchANI requires an interpreter with ASE, PyTorch, and `torchani`.
-CHGNet requires an interpreter with `chgnet` and ASE installed. OpenMM
+CHGNet requires an interpreter with `chgnet` and ASE installed. UMA requires
+`fairchem-core` and ASE, plus a local UMA checkpoint. OpenMM
 requires an interpreter with `openmm` and ASE installed, plus a serialized
 OpenMM System.
 Tests normally use simulated engines.
@@ -71,6 +73,7 @@ ASE_WORKFLOWS_SIESTA_EXECUTABLE=/path/to/siesta ASE_WORKFLOWS_SIESTA_PSEUDOS=/pa
 ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_OFF_MODEL=/path/to/MACE-OFF23_small.model python -m pytest
 ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_MP_MODEL=/path/to/mace-mp.model python -m pytest
 ASE_WORKFLOWS_CHGNET_PYTHON=/path/to/chgnet-env/bin/python python -m pytest
+ASE_WORKFLOWS_UMA_PYTHON=/path/to/uma-env/bin/python ASE_WORKFLOWS_UMA_MODEL=/path/to/uma.pt python -m pytest
 ASE_WORKFLOWS_OPENMM_PYTHON=/path/to/openmm-env/bin/python python -m pytest
 ASE_WORKFLOWS_TORCHANI_PYTHON=/path/to/torchani-env/bin/python python -m pytest
 ASE_WORKFLOWS_LAMMPS_EXECUTABLE=/path/to/lmp python -m pytest
@@ -215,6 +218,11 @@ ase-single-point --geometry crystal.cif --output crystal-chgnet \
   --engine chgnet --executable /path/to/chgnet-env/bin/python \
   --method CHGNet --basis none --charge 0 --multiplicity 1 --nprocs 1
 
+ase-single-point --geometry water.xyz --output water-uma \
+  --engine uma --executable /path/to/uma-env/bin/python \
+  --method UMA --basis none --charge 0 --multiplicity 1 \
+  --uma-model-path /path/to/uma.pt --uma-task omol --nprocs 1
+
 ase-single-point --geometry prepared.pdb --output openmm-energy \
   --engine openmm --executable /path/to/openmm-env/bin/python \
   --method OpenMM --basis none --charge 0 --multiplicity 1 \
@@ -228,7 +236,7 @@ ase-single-point --geometry argon.xyz --output argon-lammps \
 
 Input must have exactly one geometry, explicit atoms including hydrogens, and
 finite coordinates. Inputs must be nonperiodic except for MACE-MP, CHGNet,
-and OpenMM.
+OpenMM, and UMA.
 The method and basis must each be a single
 engine-specific token; arbitrary engine input blocks are not supported. For
 electronic-structure engines, charge is the total integer charge and
@@ -471,6 +479,35 @@ selects CUDA, and `--nprocs` sets PyTorch and BLAS/OpenMP thread counts.
 CHGNet uses float32 internally. Predictions can be unreliable outside the
 training domain; validate against appropriate references.
 
+FAIR-Chem UMA is a machine-learned potential, not an electronic-structure
+calculation. Install `fairchem-core` and ASE in the Python environment passed
+as `--executable`; this integration uses the `single_point` inference mode
+available in `fairchem-core` 2.27.0. Obtain a compatible
+[UMA checkpoint](https://huggingface.co/facebook/UMA) separately and supply
+its local path with `--uma-model-path`. Access to official weights requires
+accepting their terms and may require Hugging Face authentication. Verify
+the checkpoint license and use only a **trusted** checkpoint: loading model
+files can execute code. The workflow does not download the checkpoint or
+verify that it is an UMA model.
+
+Use `--method UMA --basis none` and select the appropriate `--uma-task`:
+`omol` for molecules, `omat` for inorganic materials, `oc20`, `oc22`, or
+`oc25` for catalysis, `odac` for MOFs, or `omc` for molecular crystals.
+Supported tasks depend on the checkpoint. Different tasks represent different
+levels of theory; their energies are not directly comparable. For `omol`,
+`--charge` and `--multiplicity` are the actual total molecular charge and spin
+multiplicity. For the other tasks, use `--charge 0 --multiplicity 1` as
+placeholders; magnetic states cannot be selected through these fields.
+
+Nonperiodic, partially periodic, and fully periodic inputs are accepted;
+periodic inputs require a finite, full-rank cell. Constraints are rejected.
+Initial atomic charges, magnetic moments, tags, velocities, and input metadata
+are ignored. CPU is the default; `--uma-device cuda` selects CUDA and
+`--nprocs` sets PyTorch and BLAS/OpenMP thread counts. Inference uses float32.
+The `omol` training data are nonperiodic; periodic predictions require
+particular care. Predictions can be unreliable outside the model's training
+domain. Only energy is exposed, not forces, stress, or optimization.
+
 OpenMM evaluates a pre-parameterized molecular mechanics System, not a
 quantum-chemistry calculation. Install `openmm` and ASE in the Python
 environment passed as `--executable`, and supply an OpenMM
@@ -656,7 +693,7 @@ parameters and method are suitable for the system; use DFTB+ directly for
 additional methods and spin-polarized calculations.
 
 The output directory must not already exist. It contains engine input/output
-files, `geometry.xyz` (or `geometry.json` for MACE-MP, CHGNet, and OpenMM), and `metadata.json` with the settings, ASE version, and
+files, `geometry.xyz` (or `geometry.json` for MACE-MP, CHGNet, OpenMM, and UMA), and `metadata.json` with the settings, ASE version, and
 energy in eV. Psi4 and PySCF also write input settings, calculator output,
 worker logs, and results, and record the worker's ASE and engine versions in
 metadata. PySCF also writes an SCF checkpoint. xTB writes `xtb.log` and
@@ -710,6 +747,9 @@ and data).
 OpenMM writes `geometry.json`, `openmm-input.json`, `openmm-result.json`, and
 `openmm-worker.log`; metadata records the OpenMM version and a SHA-256
 checksum of the System XML bytes used. The System XML is not copied.
+UMA writes `geometry.json`, `uma-input.json`, `uma-result.json`, and
+`uma-worker.log`; metadata records the FAIR-Chem version and checkpoint
+SHA-256. The checkpoint is not copied.
 TorchANI writes `torchani-input.json`, `torchani-result.json`, and
 `torchani-worker.log`; metadata records the TorchANI version and a SHA-256
 fingerprint of the loaded model state (tensor names, types, shapes, and data).
@@ -722,7 +762,7 @@ licensed files; handle and share it according to your VASP license.
 The engine may create additional files. Metadata is written last; failure can
 leave a partial directory without metadata. Gaussian and ORCA must report
 normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and LAMMPS; NWChem must report its timing
-marker, and the Psi4, PySCF, GPAW, MACE-OFF, MACE-MP, CHGNet, OpenMM, and TorchANI Python calls must return successfully. PySCF,
+marker, and the Psi4, PySCF, GPAW, MACE-OFF, MACE-MP, CHGNet, OpenMM, UMA, and TorchANI Python calls must return successfully. PySCF,
 CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, ABINIT, FHI-aims, MOPAC, OpenMolcas, Dalton, CFOUR, and SIESTA must also converge their SCF calculations. All engines must return a
 finite energy, but these checks do not establish scientific validity. Check
 the original engine output and convergence.
@@ -799,6 +839,10 @@ Optionally set `chgnet_device` to `"cpu"` or `"cuda"`.
 For OpenMM, set `engine="openmm"`, `method="OpenMM"`, `basis="none"`, and
 `openmm_system_path` to a serialized System XML. Optionally select
 `openmm_platform`.
+
+For UMA, set `engine="uma"`, `method="UMA"`, `basis="none"`,
+`uma_model_path` to a trusted checkpoint, and `uma_task` to the desired task.
+Optionally set `uma_device` to `"cpu"` or `"cuda"`.
 
 For ANI-2x, set `engine="torchani"`, `method="ANI-2x"`, and `basis="none"`.
 Optionally set `torchani_device` to `"cpu"` or `"cuda"`.

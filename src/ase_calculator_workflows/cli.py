@@ -15,8 +15,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run a single-point calculation.")
     parser.add_argument("--geometry", required=True, help="Single geometry in an ASE-supported format")
     parser.add_argument("--output", required=True, help="New output directory")
-    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet", "openmm"))
-    parser.add_argument("--executable", required=True, help="Engine executable, or Python interpreter for Psi4/PySCF/GPAW/MACE/TorchANI/CHGNet/OpenMM")
+    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma"))
+    parser.add_argument("--executable", required=True, help="Engine executable, or Python interpreter for Psi4/PySCF/GPAW/MACE/TorchANI/CHGNet/OpenMM/UMA")
     parser.add_argument("--method", required=True, help="Engine-specific method, e.g. B3LYP")
     parser.add_argument("--basis", required=True, help="Engine-specific basis, e.g. def2-SVP")
     parser.add_argument("--charge", required=True, type=int)
@@ -60,6 +60,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--openmm-system-path", help="Path to a serialized OpenMM System XML")
     parser.add_argument("--openmm-platform", choices=("CPU", "Reference", "CUDA", "OpenCL"),
                         help="OpenMM platform (default: CPU)")
+    parser.add_argument("--uma-model-path", help="Path to a trusted local UMA checkpoint")
+    parser.add_argument("--uma-task", choices=("omol", "omat", "oc20", "oc22", "oc25", "odac", "omc"),
+                        help="UMA task matching the application and checkpoint")
+    parser.add_argument("--uma-device", choices=("cpu", "cuda"), help="UMA inference device (default: cpu)")
     args = parser.parse_args(argv)
     try:
         pseudos = args.espresso_pseudopotential
@@ -100,6 +104,7 @@ def main(argv: list[str] | None = None) -> int:
             torchani_device=args.torchani_device,
             chgnet_device=args.chgnet_device,
             openmm_system_path=args.openmm_system_path, openmm_platform=args.openmm_platform,
+            uma_model_path=args.uma_model_path, uma_task=args.uma_task, uma_device=args.uma_device,
         )
         result = run_single_point(read_geometry(args.geometry), args.output, config)
     except (ValueError, OSError, RuntimeError, CalculatorError, CalledProcessError) as exc:

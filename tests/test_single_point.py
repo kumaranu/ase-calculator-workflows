@@ -3408,6 +3408,181 @@ print(json.dumps({"energy": float(prediction["e"]) * len(atoms)}))
 
 
 @pytest.fixture
+def fake_uma(tmp_path, monkeypatch):
+    package = tmp_path / "fairchem" / "core"
+    (package / "units" / "mlip_unit").mkdir(parents=True)
+    (package.parent / "__init__.py").write_text("")
+    (package / "units" / "__init__.py").write_text("")
+    (package / "units" / "mlip_unit" / "__init__.py").write_text("""\
+def load_predict_unit(path, device, inference_settings):
+    return {"path": str(path), "device": device, "inference_settings": inference_settings}
+""")
+    (package / "__init__.py").write_text("""\
+import json
+import os
+from pathlib import Path
+from ase.calculators.calculator import Calculator, all_changes
+
+class FAIRChemCalculator(Calculator):
+    implemented_properties = ["energy"]
+    def __init__(self, predictor, task_name):
+        super().__init__()
+        self.predictor, self.task_name = predictor, task_name
+    def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        if os.environ.get("FAKE_UMA_FAILURE"):
+            raise RuntimeError("simulated UMA failure")
+        if os.environ.get("FAKE_UMA_CHANGE_MODEL"):
+            Path(self.predictor["path"]).write_text("changed")
+        Path("uma-recorded.json").write_text(json.dumps({
+            "predictor": self.predictor, "task": self.task_name, "info": atoms.info,
+            "symbols": atoms.get_chemical_symbols(), "positions": atoms.positions.tolist(),
+            "cell": atoms.cell.array.tolist(), "pbc": atoms.pbc.tolist(),
+            "charges": atoms.get_initial_charges().tolist(),
+            "threads": os.environ["FAKE_TORCH_THREADS"],
+            "environment": [os.environ.get(name) for name in
+                            ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
+        }))
+        self.results["energy"] = float(os.environ.get("FAKE_UMA_ENERGY", "-5.25"))
+""")
+    dist = tmp_path / "fairchem_core-2.27.0.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text("Name: fairchem-core\nVersion: 2.27.0\n")
+    (tmp_path / "torch.py").write_text("""\
+import os
+def set_num_threads(count):
+    os.environ["FAKE_TORCH_THREADS"] = str(count)
+""")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path), prepend=os.pathsep)
+
+
+@pytest.fixture
+def uma_model(tmp_path):
+    model = tmp_path / "uma checkpoint.pt"
+    model.write_bytes(b"test model")
+    return str(model)
+
+
+def uma_config(program, model, **overrides):
+    values = dict(method="UMA", basis="none", uma_model_path=model, uma_task="omol")
+    values.update(overrides)
+    return config("uma", program, **values)
+
+
+@pytest.mark.parametrize("task,device", [("omol", None), ("omat", "cuda"), ("oc20", "cpu")])
+def test_uma_worker(tmp_path, fake_uma, uma_model, task, device):
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74123456789]],
+                  cell=[5, 6, 7], pbc=[True, True, False])
+    atoms.info.update(charge=99, spin=99, ignored="value")
+    atoms.set_initial_charges([0.3, -0.3])
+    result = run_single_point(atoms, tmp_path / "run", uma_config(
+        sys.executable, uma_model, uma_task=task, uma_device=device,
+        charge=1 if task == "omol" else 0, multiplicity=2 if task == "omol" else 1))
+    recorded = json.loads((result.output_dir / "uma-recorded.json").read_text())
+    assert recorded["predictor"] == {"path": uma_model, "device": device or "cpu",
+                                      "inference_settings": "single_point"}
+    assert recorded["task"] == task
+    assert recorded["info"] == ({"charge": 1, "spin": 2} if task == "omol" else {})
+    assert recorded["pbc"] == [True, True, False]
+    assert recorded["positions"] == pytest.approx(atoms.positions, abs=1e-14)
+    assert recorded["cell"] == pytest.approx(atoms.cell.array)
+    assert recorded["charges"] == [0, 0]
+    assert recorded["threads"] == "2" and recorded["environment"] == ["2"] * 3
+    assert atoms.info["charge"] == 99 and atoms.calc is None
+    assert result.energy_ev == pytest.approx(-5.25)
+    metadata = json.loads(result.metadata.read_text())
+    assert metadata["uma_version"] == "2.27.0"
+    assert metadata["uma_model_sha256"] == hashlib.sha256(Path(uma_model).read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "MACE"}, {"basis": "STO-3G"}, {"uma_task": None}, {"uma_task": "other"},
+    {"uma_device": "gpu"}, {"uma_model_path": "missing"}, {"charge": 101},
+    {"multiplicity": 101}, {"charge": 1, "multiplicity": 1},
+    {"uma_task": "omat", "charge": 1}, {"uma_task": "omat", "multiplicity": 3},
+])
+def test_uma_invalid_settings(tmp_path, uma_model, overrides):
+    with pytest.raises(ValueError):
+        run_single_point(Atoms("H2"), tmp_path / "run", uma_config(sys.executable, uma_model, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+def test_uma_invalid_geometry_and_other_engine(tmp_path, uma_model):
+    output = tmp_path / "run"
+    atoms = Atoms("H2", pbc=True)
+    with pytest.raises(ValueError, match="full-rank"):
+        run_single_point(atoms, output, uma_config(sys.executable, uma_model))
+    atoms.pbc = False
+    atoms.cell[0, 0] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        run_single_point(atoms, output, uma_config(sys.executable, uma_model))
+    atoms.cell = [5, 5, 5]
+    atoms.set_constraint(FixAtoms(indices=[0]))
+    with pytest.raises(ValueError, match="unconstrained"):
+        run_single_point(atoms, output, uma_config(sys.executable, uma_model))
+    with pytest.raises(ValueError, match="UMA-specific"):
+        run_single_point(Atoms("H2"), output, config("pyscf", sys.executable, uma_task="omol"))
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("variable,message", [
+    ("FAKE_UMA_FAILURE", "simulated UMA failure"),
+    ("FAKE_UMA_ENERGY", "finite energy"),
+    ("FAKE_UMA_CHANGE_MODEL", "checkpoint changed"),
+])
+def test_uma_worker_failure(tmp_path, fake_uma, uma_model, monkeypatch, variable, message):
+    monkeypatch.setenv(variable, "nan" if variable == "FAKE_UMA_ENERGY" else "1")
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="UMA worker failed"):
+        run_single_point(Atoms("H2"), output, uma_config(sys.executable, uma_model))
+    assert message in (output / "uma-worker.log").read_text()
+    assert not (output / "metadata.json").exists()
+
+
+def test_uma_cli(tmp_path, fake_uma, uma_model, capsys):
+    geometry = tmp_path / "water.xyz"
+    write(geometry, Atoms("H2"))
+    assert main(["--geometry", str(geometry), "--output", str(tmp_path / "run"),
+                 "--engine", "uma", "--executable", sys.executable, "--method", "UMA",
+                 "--basis", "none", "--charge", "0", "--multiplicity", "1",
+                 "--uma-model-path", uma_model, "--uma-task", "omol"]) == 0
+    assert "Energy:" in capsys.readouterr().out
+    assert json.loads((tmp_path / "run" / "uma-recorded.json").read_text())["info"] == {"charge": 0, "spin": 1}
+
+
+@pytest.mark.parametrize("task", ["omol", "omat"])
+def test_installed_uma_matches_direct_calculation(tmp_path, task):
+    python = os.environ.get("ASE_WORKFLOWS_UMA_PYTHON")
+    model = os.environ.get("ASE_WORKFLOWS_UMA_MODEL")
+    if not python or not model:
+        pytest.skip("Set ASE_WORKFLOWS_UMA_PYTHON and ASE_WORKFLOWS_UMA_MODEL")
+    atoms = (Atoms("H2O", positions=[[0, 0, 0], [0.76, 0.58, 0], [-0.76, 0.58, 0]])
+             if task == "omol" else Atoms("Si2", positions=[[0, 0, 0], [1.3575] * 3],
+                                          cell=[5.43] * 3, pbc=True))
+    result = run_single_point(atoms, tmp_path / "run", uma_config(python, model, uma_task=task, nprocs=1))
+    direct = """
+import json
+from ase.io import read
+from fairchem.core import FAIRChemCalculator
+from fairchem.core.units.mlip_unit import load_predict_unit
+import torch
+torch.set_num_threads(1)
+atoms = read(GEOMETRY)
+if TASK == "omol":
+    atoms.info.update(charge=0, spin=1)
+predictor = load_predict_unit(MODEL, device="cpu", inference_settings="single_point")
+atoms.calc = FAIRChemCalculator(predictor, task_name=TASK)
+print(json.dumps({"energy": atoms.get_potential_energy()}))
+""".replace("GEOMETRY", repr(str(result.output_dir / "geometry.json"))).replace(
+        "TASK", repr(task)).replace("MODEL", repr(str(Path(model).resolve())))
+    env = os.environ.copy()
+    env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    process = subprocess.run([python, "-c", direct], cwd=tmp_path, env=env, text=True,
+                             capture_output=True, check=True)
+    assert result.energy_ev == pytest.approx(json.loads(process.stdout.splitlines()[-1])["energy"], abs=1e-5)
+
+
+@pytest.fixture
 def fake_openmm(tmp_path, monkeypatch):
     package = tmp_path / "openmm"
     package.mkdir()
