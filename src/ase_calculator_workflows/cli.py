@@ -15,8 +15,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run an isolated-system single-point calculation.")
     parser.add_argument("--geometry", required=True, help="Single geometry in an ASE-supported format")
     parser.add_argument("--output", required=True, help="New output directory")
-    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off"))
-    parser.add_argument("--executable", required=True, help="Engine executable, or Python interpreter for Psi4/PySCF/GPAW/MACE-OFF")
+    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani"))
+    parser.add_argument("--executable", required=True, help="Engine executable, or Python interpreter for Psi4/PySCF/GPAW/MACE-OFF/TorchANI")
     parser.add_argument("--method", required=True, help="Engine-specific method, e.g. B3LYP")
     parser.add_argument("--basis", required=True, help="Engine-specific basis, e.g. def2-SVP")
     parser.add_argument("--charge", required=True, type=int)
@@ -55,6 +55,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="Element and PSML path; repeat once for each element")
     parser.add_argument("--mace-model-path", help="Path to a trusted local MACE-OFF23 checkpoint")
     parser.add_argument("--mace-device", choices=("cpu", "cuda"), help="MACE inference device (default: cpu)")
+    parser.add_argument("--torchani-device", choices=("cpu", "cuda"), help="TorchANI inference device (default: cpu)")
     args = parser.parse_args(argv)
     try:
         pseudos = args.espresso_pseudopotential
@@ -92,6 +93,7 @@ def main(argv: list[str] | None = None) -> int:
             siesta_vacuum=args.siesta_vacuum, siesta_mesh_cutoff=args.siesta_mesh_cutoff,
             siesta_pseudopotentials=dict(siesta_pseudos) if siesta_pseudos is not None else None,
             mace_model_path=args.mace_model_path, mace_device=args.mace_device,
+            torchani_device=args.torchani_device,
         )
         result = run_single_point(read_geometry(args.geometry), args.output, config)
     except (ValueError, OSError, RuntimeError, CalculatorError, CalledProcessError) as exc:
