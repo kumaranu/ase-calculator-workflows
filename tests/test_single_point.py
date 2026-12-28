@@ -3407,6 +3407,269 @@ print(json.dumps({"energy": float(prediction["e"]) * len(atoms)}))
     assert result.energy_ev == pytest.approx(json.loads(process.stdout.splitlines()[-1])["energy"], abs=1e-6)
 
 
+@pytest.fixture
+def fake_openmm(tmp_path, monkeypatch):
+    package = tmp_path / "openmm"
+    package.mkdir()
+    (package / "unit.py").write_text("""\
+class Unit:
+    def __rmul__(self, value): return value
+angstrom = Unit()
+picoseconds = Unit()
+kilojoules_per_mole = Unit()
+def Quantity(value, units): return value
+""")
+    (package / "__init__.py").write_text("""\
+import json
+import os
+from pathlib import Path
+
+__version__ = "test-openmm"
+class System:
+    def __init__(self, data): self.data = data
+    def getNumParticles(self): return self.data["particles"]
+    def isVirtualSite(self, index): return index in self.data.get("virtual", [])
+    def usesPeriodicBoundaryConditions(self): return self.data["periodic"]
+class XmlSerializer:
+    @staticmethod
+    def deserialize(text):
+        data = json.loads(text)
+        return object() if data.get("wrong_type") else System(data)
+class Platform:
+    @staticmethod
+    def getPlatformByName(name): return name
+class VerletIntegrator:
+    def __init__(self, step): pass
+class Vec3(tuple):
+    def __new__(cls, *args): return tuple.__new__(cls, args)
+    def __mul__(self, other): return list(self)
+class Context:
+    def __init__(self, system, integrator, platform, properties):
+        self.platform, self.properties, self.cell = platform, properties, None
+    def setPeriodicBoxVectors(self, *vectors): self.cell = vectors
+    def setPositions(self, positions): self.positions = positions.tolist()
+    def getState(self, getEnergy):
+        if os.environ.get("FAKE_OPENMM_FAILURE"):
+            raise RuntimeError("simulated OpenMM failure")
+        Path("openmm-recorded.json").write_text(json.dumps({
+            "platform": self.platform, "properties": self.properties,
+            "cell": self.cell, "positions": self.positions, "energy_requested": getEnergy,
+        }))
+        return self
+    def getPotentialEnergy(self): return self
+    def value_in_unit(self, units): return float(os.environ.get("FAKE_OPENMM_ENERGY", "-5.25"))
+""")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path), prepend=os.pathsep)
+
+
+@pytest.fixture
+def openmm_system(tmp_path):
+    path = tmp_path / "system [test].xml"
+    path.write_text(json.dumps({"particles": 2, "periodic": False}))
+    return str(path)
+
+
+def openmm_config(program, system, **overrides):
+    values = dict(method="OpenMM", basis="none", openmm_system_path=system)
+    values.update(overrides)
+    return config("openmm", program, **values)
+
+
+@pytest.mark.parametrize("periodic,platform", [(False, None), (True, "CPU"), (False, "Reference")])
+def test_openmm_worker(tmp_path, fake_openmm, openmm_system, periodic, platform):
+    from ase.units import kJ, mol
+
+    Path(openmm_system).write_text(json.dumps({"particles": 2, "periodic": periodic}))
+    atoms = Atoms("NaCl", positions=[[0.123456789012345, 0, 0], [1.5, 0, 0]],
+                  cell=[[30.123456789012345, 0, 0], [1, 30, 0], [0.5, 0.5, 30]], pbc=periodic)
+    atoms.set_initial_charges([0.3, -0.3])
+    original = atoms.copy()
+    result = run_single_point(atoms, tmp_path / "run with spaces",
+                              openmm_config(sys.executable, openmm_system,
+                                            openmm_platform=platform,
+                                            nprocs=1 if platform == "Reference" else 2))
+    recorded = json.loads((result.output_dir / "openmm-recorded.json").read_text())
+    assert recorded["platform"] == (platform or "CPU")
+    assert recorded["properties"] == ({} if platform == "Reference" else {"Threads": "2"})
+    assert recorded["energy_requested"] is True
+    assert recorded["positions"] == pytest.approx(atoms.positions, rel=0, abs=1e-15)
+    if periodic:
+        assert recorded["cell"] == pytest.approx(atoms.cell.array, rel=0, abs=1e-15)
+    else:
+        assert recorded["cell"] is None
+    assert result.energy_ev == pytest.approx(-5.25 * kJ / mol)
+    metadata = json.loads(result.metadata.read_text())
+    assert metadata["openmm_version"] == "test-openmm"
+    assert metadata["openmm_system_sha256"] == hashlib.sha256(Path(openmm_system).read_bytes()).hexdigest()
+    assert atoms.positions == pytest.approx(original.positions)
+    assert atoms.get_initial_charges() == pytest.approx(original.get_initial_charges())
+    assert atoms.calc is None
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "LJ"}, {"basis": "STO-3G"}, {"charge": 1}, {"multiplicity": 3},
+    {"openmm_system_path": None}, {"openmm_system_path": "missing.xml"},
+    {"openmm_platform": "gpu"}, {"openmm_platform": "Reference", "nprocs": 2},
+])
+def test_openmm_invalid_settings(tmp_path, openmm_system, overrides):
+    with pytest.raises(ValueError):
+        run_single_point(Atoms("NaCl"), tmp_path / "run", openmm_config(sys.executable, openmm_system, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+def test_openmm_relative_system_path(tmp_path, fake_openmm, openmm_system, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    result = run_single_point(Atoms("NaCl"), "run",
+                              openmm_config(sys.executable, Path(openmm_system).name))
+    settings = json.loads((result.output_dir / "openmm-input.json").read_text())
+    assert settings["openmm_system_path"] == openmm_system
+
+
+def test_openmm_invalid_geometry(tmp_path, openmm_system):
+    from ase.constraints import FixAtoms
+
+    output = tmp_path / "run"
+    atoms = Atoms("NaCl", cell=[3, 3, 3], pbc=[True, True, False])
+    with pytest.raises(ValueError, match="fully periodic or nonperiodic"):
+        run_single_point(atoms, output, openmm_config(sys.executable, openmm_system))
+    atoms.pbc = True
+    atoms.cell[0, 1] = 0.2
+    with pytest.raises(ValueError, match="reduced triclinic"):
+        run_single_point(atoms, output, openmm_config(sys.executable, openmm_system))
+    atoms.cell[0, 1] = 0
+    atoms.cell[1, 0] = 2
+    with pytest.raises(ValueError, match="reduced triclinic"):
+        run_single_point(atoms, output, openmm_config(sys.executable, openmm_system))
+    atoms.cell[0, 0] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        run_single_point(atoms, output, openmm_config(sys.executable, openmm_system))
+    atoms.set_constraint(FixAtoms(indices=[0]))
+    with pytest.raises(ValueError, match="unconstrained"):
+        run_single_point(atoms, output, openmm_config(sys.executable, openmm_system))
+    with pytest.raises(ValueError, match="OpenMM-specific"):
+        run_single_point(Atoms("H2"), output, config("pyscf", sys.executable, openmm_platform="CPU"))
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("system_data,variable,value,message", [
+    ({"particles": 3, "periodic": False}, None, None, "particle count"),
+    ({"particles": 2, "periodic": True}, None, None, "periodic boundaries"),
+    ({"particles": 2, "periodic": False, "virtual": [1]}, None, None, "virtual sites"),
+    ({"wrong_type": True}, None, None, "must contain a System"),
+    ({"particles": 2, "periodic": False}, "FAKE_OPENMM_FAILURE", "1", "simulated OpenMM failure"),
+    ({"particles": 2, "periodic": False}, "FAKE_OPENMM_ENERGY", "nan", "finite energy"),
+])
+def test_openmm_worker_failure(tmp_path, fake_openmm, openmm_system, monkeypatch,
+                               system_data, variable, value, message):
+    Path(openmm_system).write_text(json.dumps(system_data))
+    if variable:
+        monkeypatch.setenv(variable, value)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="OpenMM worker failed"):
+        run_single_point(Atoms("NaCl"), output, openmm_config(sys.executable, openmm_system))
+    assert message in (output / "openmm-worker.log").read_text()
+    assert not (output / "metadata.json").exists()
+
+
+def test_openmm_cli(tmp_path, fake_openmm, openmm_system, capsys):
+    geometry = tmp_path / "geometry.xyz"
+    write(geometry, Atoms("NaCl"))
+    assert main(["--geometry", str(geometry), "--output", str(tmp_path / "run"),
+                 "--engine", "openmm", "--executable", sys.executable, "--method", "OpenMM",
+                 "--basis", "none", "--charge", "0", "--multiplicity", "1",
+                 "--openmm-system-path", openmm_system]) == 0
+    assert "Energy:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("periodic", [False, True])
+def test_installed_openmm_harmonic_energy(tmp_path, periodic):
+    from ase.units import kJ, mol
+
+    python = os.environ.get("ASE_WORKFLOWS_OPENMM_PYTHON")
+    if not python:
+        pytest.skip("Set ASE_WORKFLOWS_OPENMM_PYTHON to a Python with OpenMM and ASE")
+    system_path = tmp_path / "system.xml"
+    create_system = """
+import openmm
+from pathlib import Path
+system = openmm.System()
+system.addParticle(12)
+system.addParticle(12)
+force = openmm.HarmonicBondForce()
+force.addBond(0, 1, 0.1, 1000)
+force.setUsesPeriodicBoundaryConditions(PERIODIC)
+system.addForce(force)
+system.setDefaultPeriodicBoxVectors(openmm.Vec3(4, 0, 0), openmm.Vec3(0, 4, 0), openmm.Vec3(0, 0, 4))
+Path(OUTPUT).write_text(openmm.XmlSerializer.serialize(system))
+""".replace("PERIODIC", repr(periodic)).replace("OUTPUT", repr(str(system_path)))
+    subprocess.run([python, "-c", create_system], cwd=tmp_path, check=True, capture_output=True, text=True)
+    distance = 29.5 if periodic else 1.5
+    atoms = Atoms("C2", positions=[[0, 0, 0], [distance, 0, 0]], cell=[30] * 3, pbc=periodic)
+    result = run_single_point(atoms, tmp_path / "run", openmm_config(python, str(system_path), nprocs=1))
+    assert result.energy_ev == pytest.approx(0.5 * 1000 * (0.05 ** 2) * kJ / mol, rel=1e-5)
+    assert json.loads(result.metadata.read_text())["openmm_version"]
+
+
+@pytest.mark.parametrize("platform,nprocs", [("CPU", 2), ("Reference", 1)])
+def test_installed_openmm_tip3p_water(tmp_path, platform, nprocs):
+    from ase.units import kJ, mol
+
+    python = os.environ.get("ASE_WORKFLOWS_OPENMM_PYTHON")
+    if not python:
+        pytest.skip("Set ASE_WORKFLOWS_OPENMM_PYTHON to a Python with OpenMM and ASE")
+    system_path = tmp_path / "water-system.xml"
+    positions = [[0, 0, 0], [1.01, 0, 0], [-0.24, 0.93, 0]]
+    create_system = """
+import json
+import openmm
+from openmm import app, unit
+from pathlib import Path
+top = app.Topology()
+residue = top.addResidue("HOH", top.addChain())
+oxygen = top.addAtom("O", app.element.oxygen, residue)
+h1 = top.addAtom("H1", app.element.hydrogen, residue)
+h2 = top.addAtom("H2", app.element.hydrogen, residue)
+top.addBond(oxygen, h1)
+top.addBond(oxygen, h2)
+system = app.ForceField("tip3p.xml").createSystem(top, nonbondedMethod=app.NoCutoff, constraints=None)
+Path(OUTPUT).write_text(openmm.XmlSerializer.serialize(system))
+integrator = openmm.VerletIntegrator(0.001)
+context = openmm.Context(system, integrator, openmm.Platform.getPlatformByName("Reference"))
+context.setPositions(unit.Quantity(POSITIONS, unit.angstrom))
+energy = context.getState(getEnergy=True).getPotentialEnergy().value_in_unit(unit.kilojoules_per_mole)
+print(json.dumps({"energy_kj_per_mol": energy}))
+""".replace("OUTPUT", repr(str(system_path))).replace("POSITIONS", repr(positions))
+    process = subprocess.run([python, "-c", create_system], cwd=tmp_path, check=True,
+                             capture_output=True, text=True)
+    reference = json.loads(process.stdout.splitlines()[-1])["energy_kj_per_mol"] * kJ / mol
+    result = run_single_point(Atoms("OH2", positions=positions), tmp_path / "run",
+                              openmm_config(python, str(system_path), openmm_platform=platform, nprocs=nprocs))
+    assert result.energy_ev == pytest.approx(reference, rel=1e-6, abs=1e-10)
+
+
+def test_installed_openmm_rejects_virtual_sites(tmp_path):
+    python = os.environ.get("ASE_WORKFLOWS_OPENMM_PYTHON")
+    if not python:
+        pytest.skip("Set ASE_WORKFLOWS_OPENMM_PYTHON to a Python with OpenMM and ASE")
+    system_path = tmp_path / "virtual.xml"
+    create_system = """
+import openmm
+from pathlib import Path
+system = openmm.System()
+system.addParticle(12)
+system.addParticle(12)
+system.addParticle(0)
+system.setVirtualSite(2, openmm.TwoParticleAverageSite(0, 1, 0.5, 0.5))
+Path(OUTPUT).write_text(openmm.XmlSerializer.serialize(system))
+""".replace("OUTPUT", repr(str(system_path)))
+    subprocess.run([python, "-c", create_system], cwd=tmp_path, check=True, capture_output=True, text=True)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="OpenMM worker failed"):
+        run_single_point(Atoms("C3"), output, openmm_config(python, str(system_path), nprocs=1))
+    assert "virtual sites" in (output / "openmm-worker.log").read_text()
+    assert not (output / "metadata.json").exists()
+
+
 def gpaw_config(program, **overrides):
     values = dict(method="PBE", basis="grid", gpaw_vacuum=6.0, gpaw_grid_spacing=0.2)
     values.update(overrides)
