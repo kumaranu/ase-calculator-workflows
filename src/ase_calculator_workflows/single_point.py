@@ -86,6 +86,8 @@ class SinglePointConfig:
     dftd4_python: str | None = None
     matgl_model_dir: str | None = None
     matgl_device: str | None = None
+    mattersim_model_path: str | None = None
+    mattersim_device: str | None = None
     nequip_model_path: str | None = None
     nequip_device: str | None = None
     nequip_energy_units_to_ev: float | None = None
@@ -168,8 +170,8 @@ def _siesta_valence_electrons(atoms: Atoms, pseudos: dict[str, str]) -> int:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip", "deepmd", "aimnet2", "molpro", "gromacs", "amber"):
-        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, mopac, openmolcas, dalton, cfour, siesta, mace_off, torchani, mace_mp, chgnet, openmm, uma, matgl, nequip, deepmd, aimnet2, molpro, gromacs, or amber.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "mattersim", "nequip", "deepmd", "aimnet2", "molpro", "gromacs", "amber"):
+        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, mopac, openmolcas, dalton, cfour, siesta, mace_off, torchani, mace_mp, chgnet, openmm, uma, matgl, mattersim, nequip, deepmd, aimnet2, molpro, gromacs, or amber.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -256,6 +258,23 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             raise ValueError("NequIP species mapping must give a nonempty model type for every input element.")
     elif any(value is not None for value in nequip_options):
         raise ValueError("NequIP-specific options can only be used with the NequIP engine.")
+    if config.engine == "mattersim":
+        if config.method.upper() != "MATTERSIM" or config.basis.lower() != "none":
+            raise ValueError("MatterSim requires method MatterSim and basis none.")
+        if config.charge != 0 or config.multiplicity != 1:
+            raise ValueError("MatterSim requires charge 0 and multiplicity 1 as placeholders.")
+        if config.mattersim_device not in (None, "cpu", "cuda"):
+            raise ValueError("mattersim_device must be cpu or cuda.")
+        if not isinstance(config.mattersim_model_path, str) or not Path(config.mattersim_model_path).is_file():
+            raise ValueError("MatterSim requires a local checkpoint file.")
+        try:
+            with Path(config.mattersim_model_path).open("rb") as model_file:
+                if not model_file.read(1):
+                    raise ValueError("MatterSim requires a nonempty checkpoint file.")
+        except OSError as exc:
+            raise ValueError("MatterSim requires a readable checkpoint file.") from exc
+    elif config.mattersim_model_path is not None or config.mattersim_device is not None:
+        raise ValueError("MatterSim-specific options can only be used with the MatterSim engine.")
     if config.engine == "matgl":
         if config.method.upper() != "M3GNET" or config.basis.lower() != "none":
             raise ValueError("MatGL requires method M3GNet and basis none.")
@@ -659,10 +678,10 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
         raise ValueError("LAMMPS-specific options can only be used with the LAMMPS engine.")
     if len(atoms) == 0 or np.any(atoms.numbers <= 0):
         raise ValueError("A geometry with real atoms is required.")
-    if config.engine in ("mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip", "deepmd", "gromacs") and atoms.constraints:
-        name = {"mace_mp": "MACE-MP", "chgnet": "CHGNet", "openmm": "OpenMM", "uma": "UMA", "matgl": "MatGL", "nequip": "NequIP", "deepmd": "DeePMD-kit", "gromacs": "GROMACS"}[config.engine]
+    if config.engine in ("mace_mp", "chgnet", "openmm", "uma", "matgl", "mattersim", "nequip", "deepmd", "gromacs") and atoms.constraints:
+        name = {"mace_mp": "MACE-MP", "chgnet": "CHGNet", "openmm": "OpenMM", "uma": "UMA", "matgl": "MatGL", "mattersim": "MatterSim", "nequip": "NequIP", "deepmd": "DeePMD-kit", "gromacs": "GROMACS"}[config.engine]
         raise ValueError(f"{name} requires unconstrained geometries.")
-    if config.engine not in ("mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip", "deepmd", "gromacs") and (atoms.constraints or atoms.pbc.any()):
+    if config.engine not in ("mace_mp", "chgnet", "openmm", "uma", "matgl", "mattersim", "nequip", "deepmd", "gromacs") and (atoms.constraints or atoms.pbc.any()):
         raise ValueError("Only non-periodic, unconstrained geometries are supported.")
     if not np.isfinite(atoms.positions).all():
         raise ValueError("Atomic coordinates must be finite.")
@@ -690,6 +709,10 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
         cell = np.asarray(atoms.cell)
         if not np.isfinite(cell).all() or np.linalg.matrix_rank(cell) != 3:
             raise ValueError("CHGNet requires finite, linearly independent cell vectors.")
+    if config.engine == "mattersim":
+        cell = np.asarray(atoms.cell)
+        if not atoms.pbc.all() or not np.isfinite(cell).all() or np.linalg.matrix_rank(cell) != 3:
+            raise ValueError("MatterSim requires a fully periodic crystal with finite, linearly independent cell vectors.")
     if config.engine == "uma":
         cell = np.asarray(atoms.cell)
         if not np.isfinite(cell).all() or (atoms.pbc.any() and np.linalg.matrix_rank(cell) != 3):
@@ -785,7 +808,7 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             cell = np.ptp(atoms.positions, axis=0) + 2 * float(vacuum)
         if not np.isfinite(cell).all():
             raise ValueError(f"{config.engine.upper()} cell dimensions must be finite.")
-    if (config.engine not in ("lammps", "mace_mp", "chgnet", "openmm", "matgl", "nequip", "deepmd", "gromacs", "amber")
+    if (config.engine not in ("lammps", "mace_mp", "chgnet", "openmm", "matgl", "mattersim", "nequip", "deepmd", "gromacs", "amber")
             and (config.engine != "uma" or config.uma_task == "omol")
             and not (config.engine == "xtb" and config.method.lower() == "gfn-ff")):
         electrons = int(atoms.numbers.sum()) - config.charge
@@ -795,7 +818,7 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
     executable = shutil.which(config.executable)
     if executable is None:
         raise FileNotFoundError(f"Executable not found or not executable: {config.executable}")
-    if config.engine in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip", "deepmd", "aimnet2", "amber"):
+    if config.engine in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "mattersim", "nequip", "deepmd", "aimnet2", "amber"):
         return Path(executable).absolute()
     if config.engine == "turbomole":
         define = Path(executable).absolute()
@@ -857,6 +880,9 @@ def _settings(config: SinglePointConfig) -> dict:
             del settings[name]
     if config.engine != "matgl":
         for name in ("matgl_model_dir", "matgl_device"):
+            del settings[name]
+    if config.engine != "mattersim":
+        for name in ("mattersim_model_path", "mattersim_device"):
             del settings[name]
     if config.engine != "nequip":
         for name in ("nequip_model_path", "nequip_device", "nequip_energy_units_to_ev",
@@ -2014,7 +2040,7 @@ def _run_python_engine(
     atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path
 ) -> _PythonEngineResult:
     engine = config.engine
-    if engine in ("mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip", "deepmd"):
+    if engine in ("mace_mp", "chgnet", "openmm", "uma", "matgl", "mattersim", "nequip", "deepmd"):
         geometry = Atoms(numbers=atoms.numbers, positions=atoms.positions, cell=atoms.cell, pbc=atoms.pbc)
         write(output / "geometry.json", geometry, format="json")
     elif engine in ("mace_off", "torchani", "aimnet2", "amber") or config.dftd4_python is not None:
@@ -2034,6 +2060,9 @@ def _run_python_engine(
     if engine == "matgl":
         assert config.matgl_model_dir is not None
         settings["matgl_model_dir"] = str(Path(config.matgl_model_dir).resolve())
+    if engine == "mattersim":
+        assert config.mattersim_model_path is not None
+        settings["mattersim_model_path"] = str(Path(config.mattersim_model_path).resolve())
     if engine == "nequip":
         assert config.nequip_model_path is not None
         settings["nequip_model_path"] = str(Path(config.nequip_model_path).resolve())
@@ -2050,7 +2079,7 @@ def _run_python_engine(
     worker = Path(__file__).resolve().with_name(f"_{engine}_worker.py")
     worker_log = output / f"{engine}-worker.log"
     env = os.environ.copy()
-    if engine in ("gpaw", "mace_off", "torchani", "mace_mp", "chgnet", "uma", "matgl", "nequip", "deepmd", "aimnet2", "amber"):
+    if engine in ("gpaw", "mace_off", "torchani", "mace_mp", "chgnet", "uma", "matgl", "mattersim", "nequip", "deepmd", "aimnet2", "amber"):
         for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
             env[name] = str(config.nprocs)
     if engine == "deepmd":
@@ -2067,11 +2096,11 @@ def _run_python_engine(
                 check=True,
             )
         except subprocess.CalledProcessError as exc:
-            engine_name = {"psi4": "Psi4", "pyscf": "PySCF", "gpaw": "GPAW", "mace_off": "MACE-OFF", "torchani": "TorchANI", "mace_mp": "MACE-MP", "chgnet": "CHGNet", "openmm": "OpenMM", "uma": "UMA", "matgl": "MatGL", "nequip": "NequIP", "deepmd": "DeePMD-kit", "aimnet2": "AIMNet2", "amber": "AMBER"}[engine]
+            engine_name = {"psi4": "Psi4", "pyscf": "PySCF", "gpaw": "GPAW", "mace_off": "MACE-OFF", "torchani": "TorchANI", "mace_mp": "MACE-MP", "chgnet": "CHGNet", "openmm": "OpenMM", "uma": "UMA", "matgl": "MatGL", "mattersim": "MatterSim", "nequip": "NequIP", "deepmd": "DeePMD-kit", "aimnet2": "AIMNet2", "amber": "AMBER"}[engine]
             raise RuntimeError(f"{engine_name} worker failed; inspect {worker_log}") from exc
     result = json.loads((output / f"{engine}-result.json").read_text())
-    model_sha256 = result.get("model_sha256") if engine in ("mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip", "deepmd", "aimnet2", "amber") else None
-    if engine in ("mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip", "deepmd", "aimnet2", "amber") and (
+    model_sha256 = result.get("model_sha256") if engine in ("mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "mattersim", "nequip", "deepmd", "aimnet2", "amber") else None
+    if engine in ("mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "mattersim", "nequip", "deepmd", "aimnet2", "amber") and (
         not isinstance(model_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", model_sha256)
     ):
         source = "System" if engine == "openmm" else "model"
@@ -2207,10 +2236,10 @@ def run_single_point(
     elif config.engine == "xtb":
         energy, xtb_version = _run_xtb(work, output, config, executable)
         log = output / "xtb.log"
-    elif config.engine in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip", "deepmd", "aimnet2", "amber"):
+    elif config.engine in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "mattersim", "nequip", "deepmd", "aimnet2", "amber"):
         python_result = _run_python_engine(work, output, config, executable)
         energy = float(python_result["energy_ev"])
-        log = output / {"psi4": "calculation.dat", "pyscf": "pyscf.log", "gpaw": "gpaw.log", "mace_off": "mace_off-worker.log", "torchani": "torchani-worker.log", "mace_mp": "mace_mp-worker.log", "chgnet": "chgnet-worker.log", "openmm": "openmm-worker.log", "uma": "uma-worker.log", "matgl": "matgl-worker.log", "nequip": "nequip-worker.log", "deepmd": "deepmd-worker.log", "aimnet2": "aimnet2-worker.log", "amber": "amber-worker.log"}[config.engine]
+        log = output / {"psi4": "calculation.dat", "pyscf": "pyscf.log", "gpaw": "gpaw.log", "mace_off": "mace_off-worker.log", "torchani": "torchani-worker.log", "mace_mp": "mace_mp-worker.log", "chgnet": "chgnet-worker.log", "openmm": "openmm-worker.log", "uma": "uma-worker.log", "matgl": "matgl-worker.log", "mattersim": "mattersim-worker.log", "nequip": "nequip-worker.log", "deepmd": "deepmd-worker.log", "aimnet2": "aimnet2-worker.log", "amber": "amber-worker.log"}[config.engine]
     else:
         if config.engine == "gaussian":
             calc = Gaussian(
@@ -2265,7 +2294,7 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip", "deepmd", "aimnet2", "amber", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "molpro", "gromacs"):
+    if config.engine not in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "mattersim", "nequip", "deepmd", "aimnet2", "amber", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "molpro", "gromacs"):
         if config.dftd4_python is not None:
             write(output / "geometry.xyz", atoms, format="xyz", fmt="% .17g")
         else:
@@ -2306,6 +2335,8 @@ def run_single_point(
             metadata_data["uma_model_sha256"] = python_result["model_sha256"]
         if config.engine == "matgl":
             metadata_data["matgl_model_sha256"] = python_result["model_sha256"]
+        if config.engine == "mattersim":
+            metadata_data["mattersim_model_sha256"] = python_result["model_sha256"]
         if config.engine == "nequip":
             metadata_data["nequip_model_sha256"] = python_result["model_sha256"]
         if config.engine == "deepmd":
