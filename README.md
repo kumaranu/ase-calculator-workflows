@@ -3,7 +3,7 @@
 A standalone Python API and CLI for **single-point energies** using ASE
 geometries. The electronic-structure engines are Gaussian, ORCA, NWChem, Psi4,
 PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
-Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, and SIESTA.
+Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and Molpro.
 MACE-OFF23, TorchANI's ANI-2x, and AIMNet2 provide machine-learned molecular potentials;
 MACE-MP, CHGNet, and MatGL/M3GNet provide machine-learned materials potentials. FAIR-Chem
 UMA provides machine-learned potentials for molecules and materials. OpenMM
@@ -78,6 +78,7 @@ ASE_WORKFLOWS_MOPAC_EXECUTABLE=/path/to/mopac python -m pytest
 ASE_WORKFLOWS_OPENMOLCAS_EXECUTABLE=/path/to/pymolcas python -m pytest
 ASE_WORKFLOWS_DALTON_EXECUTABLE=/path/to/dalton python -m pytest
 ASE_WORKFLOWS_CFOUR_EXECUTABLE=/path/to/xcfour ASE_WORKFLOWS_CFOUR_GENBAS=/path/to/GENBAS python -m pytest
+ASE_WORKFLOWS_MOLPRO_EXECUTABLE=/path/to/molpro python -m pytest
 ASE_WORKFLOWS_SIESTA_EXECUTABLE=/path/to/siesta ASE_WORKFLOWS_SIESTA_PSEUDOS=/path/to/psml-files python -m pytest
 ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_OFF_MODEL=/path/to/MACE-OFF23_small.model python -m pytest
 ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_MP_MODEL=/path/to/mace-mp.model python -m pytest
@@ -210,6 +211,10 @@ ase-single-point --geometry water.xyz --output water-dalton \
 ase-single-point --geometry water.xyz --output water-cfour \
   --engine cfour --executable /path/to/xcfour --method CCSD --basis PVDZ \
   --cfour-genbas /path/to/GENBAS --charge 0 --multiplicity 1 --nprocs 1
+
+ase-single-point --geometry water.xyz --output water-molpro \
+  --engine molpro --executable /path/to/molpro --method HF --basis STO-3G \
+  --charge 0 --multiplicity 1 --nprocs 1
 
 ase-single-point --geometry water.xyz --output water-siesta \
   --engine siesta --executable /path/to/siesta --method PBE --basis DZP \
@@ -417,6 +422,24 @@ are retained in `scratch/` inside the output directory. Since Dalton launchers
 may not quote paths safely, the resolved output and executable paths may contain
 only letters, digits, `/`, `.`, `_`, and `-` (no spaces). Inherited custom
 Dalton launcher, process-count, and output-file settings are ignored.
+
+Molpro requires a separately installed and licensed `molpro` launcher and
+basis library. This initial adapter supports RHF (`--method HF`) with STO-3G,
+3-21G, 6-31G, cc-pVDZ, or cc-pVTZ for nonperiodic, unconstrained, charged or
+neutral singlets containing H through Ar, with a positive electron count and
+`--nprocs 1`. Availability of a basis depends on its elements. It disables
+symmetry and reorientation; other numerical settings use Molpro defaults.
+Initial atomic charges, magnetic moments, velocities, and cell are ignored.
+
+The workflow checks the electron count and reported RHF iteration data,
+including the printed density and energy thresholds, the final energy, and
+completion marker. Iteration energies are printed at limited precision;
+inspect the output and convergence independently. The launcher uses the
+output directory for scratch and wavefunction files and ignores inherited
+`MOLPRO_OPTIONS`; configure licensing and Molpro's other runtime requirements
+separately. The parser was checked against a public Molpro 2012 output, but
+the adapter has not been tested with a licensed installation. Other methods,
+open-shell states, and parallel runs are not implemented.
 
 CFOUR requires a separately installed and licensed `xcfour` executable and
 its `GENBAS` basis library. Supply the library with `--cfour-genbas`; it is
@@ -921,6 +944,9 @@ Dalton writes `calculation.dal`, `calculation.mol`, `calculation.out`, and
 `dalton-launcher.log`; metadata records its version.
 CFOUR writes `ZMAT`, a copy of `GENBAS`, and `cfour.log`, among other files;
 metadata records its version. Handle the basis library according to its license.
+Molpro writes `calculation.inp`, `calculation.out`, and
+`molpro-launcher.log`, along with its scratch and wavefunction files;
+metadata records the Molpro version.
 SIESTA writes `siesta.fdf`, `siesta.log`, and copies the PSML files as
 `ELEMENT.psml`; metadata records its version. Handle the copies according to
 their licenses.
@@ -968,9 +994,9 @@ pseudopotential paths. Its output includes a `POTCAR` assembled from your
 licensed files; handle and share it according to your VASP license.
 The engine may create additional files. Metadata is written last; failure can
 leave a partial directory without metadata. Gaussian and ORCA must report
-normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and LAMMPS; NWChem must report its timing
+normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and LAMMPS; Molpro must report completed RHF output; NWChem must report its timing
 marker, and the Psi4, PySCF, GPAW, MACE-OFF, MACE-MP, CHGNet, OpenMM, UMA, MatGL, NequIP, DeePMD-kit, AIMNet2, and TorchANI Python calls must return successfully. PySCF,
-CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, ABINIT, FHI-aims, MOPAC, OpenMolcas, Dalton, CFOUR, and SIESTA must also converge their SCF calculations. All engines must return a
+CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, ABINIT, FHI-aims, MOPAC, OpenMolcas, Dalton, CFOUR, Molpro, and SIESTA must also converge their SCF calculations. All engines must return a
 finite energy, but these checks do not establish scientific validity. Check
 the original engine output and convergence.
 
@@ -1028,6 +1054,9 @@ of the supported methods and bases above.
 
 For CFOUR, set `engine="cfour"`, supply `xcfour`, and pass the path to the
 basis library as `cfour_genbas` to `SinglePointConfig`.
+
+For Molpro, set `engine="molpro"`, `method="HF"`, and supply the Molpro
+launcher and a supported basis.
 
 For SIESTA, set `engine="siesta"` and supply `siesta_vacuum` (Angstrom),
 `siesta_mesh_cutoff` (Ry), and `siesta_pseudopotentials` (a dictionary
