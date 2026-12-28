@@ -15,7 +15,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run a single-point calculation.")
     parser.add_argument("--geometry", required=True, help="Single geometry in an ASE-supported format")
     parser.add_argument("--output", required=True, help="New output directory")
-    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "mattersim", "orb", "nequip", "deepmd", "aimnet2", "aceff", "mlip", "lightaimd", "ferminet", "molpro", "gromacs", "amber"))
+    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "mattersim", "matlantis", "orb", "nequip", "deepmd", "aimnet2", "aceff", "mlip", "lightaimd", "ferminet", "molpro", "gromacs", "amber"))
     parser.add_argument("--executable", required=True, help="Engine executable, or Python interpreter for Python-based engines including AMBER")
     parser.add_argument("--method", required=True, help="Engine-specific method, e.g. B3LYP")
     parser.add_argument("--basis", required=True, help="Engine-specific basis, e.g. def2-SVP")
@@ -71,6 +71,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--matgl-device", choices=("cpu", "cuda"), help="MatGL inference device (default: cpu)")
     parser.add_argument("--mattersim-model-path", help="Path to a trusted local MatterSim checkpoint")
     parser.add_argument("--mattersim-device", choices=("cpu", "cuda"), help="MatterSim inference device (default: cpu)")
+    parser.add_argument("--matlantis-model-version", help="Explicit Matlantis PFP model version, e.g. v8.0.0")
+    parser.add_argument("--matlantis-allow-remote", action="store_true", help="Allow geometry to be sent to Matlantis")
     parser.add_argument("--orb-model-path", help="Path to a trusted local ORB checkpoint")
     parser.add_argument("--orb-device", choices=("cpu", "cuda"), help="ORB inference device (default: cpu)")
     parser.add_argument("--nequip-model-path", help="Path to a trusted local compiled NequIP model")
@@ -138,6 +140,7 @@ def main(argv: list[str] | None = None) -> int:
             dftd4_python=args.dftd4_python,
             matgl_model_dir=args.matgl_model_dir, matgl_device=args.matgl_device,
             mattersim_model_path=args.mattersim_model_path, mattersim_device=args.mattersim_device,
+            matlantis_model_version=args.matlantis_model_version, matlantis_allow_remote=args.matlantis_allow_remote,
             orb_model_path=args.orb_model_path, orb_device=args.orb_device,
             nequip_model_path=args.nequip_model_path, nequip_device=args.nequip_device,
             nequip_energy_units_to_ev=args.nequip_energy_units_to_ev,
