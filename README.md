@@ -7,7 +7,8 @@ Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR
 MACE-OFF23 and TorchANI's ANI-2x provide machine-learned molecular potentials;
 MACE-MP, CHGNet, and MatGL/M3GNet provide machine-learned materials potentials. FAIR-Chem
 UMA provides machine-learned potentials for molecules and materials. OpenMM
-evaluates user-parameterized molecular mechanics systems. LAMMPS
+evaluates user-parameterized molecular mechanics systems. NequIP runs
+user-supplied compiled machine-learned potentials. LAMMPS
 supports a classical Lennard-Jones model for single-element atomic clusters.
 An optional DFT-D4 dispersion correction is available for selected
 electronic-structure calculations.
@@ -42,7 +43,9 @@ interpreter with ASE and `mace-torch` installed and a separate local model
 checkpoint. TorchANI requires an interpreter with ASE, PyTorch, and `torchani`.
 CHGNet requires an interpreter with `chgnet` and ASE installed. UMA requires
 `fairchem-core` and ASE, plus a local UMA checkpoint. MatGL requires an
-interpreter with MatGL and ASE, plus a local M3GNet potential. OpenMM
+interpreter with MatGL and ASE, plus a local M3GNet potential. NequIP requires
+an interpreter with NequIP 0.19.3 through 0.19.x and ASE, plus a compatible
+compiled model. OpenMM
 requires an interpreter with `openmm` and ASE installed, plus a serialized
 OpenMM System.
 Tests normally use simulated engines.
@@ -78,6 +81,7 @@ ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_MP_MOD
 ASE_WORKFLOWS_CHGNET_PYTHON=/path/to/chgnet-env/bin/python python -m pytest
 ASE_WORKFLOWS_UMA_PYTHON=/path/to/uma-env/bin/python ASE_WORKFLOWS_UMA_MODEL=/path/to/uma.pt python -m pytest
 ASE_WORKFLOWS_MATGL_PYTHON=/path/to/matgl-env/bin/python ASE_WORKFLOWS_MATGL_MODEL=/path/to/matgl-model python -m pytest
+ASE_WORKFLOWS_NEQUIP_PYTHON=/path/to/nequip-env/bin/python ASE_WORKFLOWS_NEQUIP_MODEL=/path/to/silicon.nequip.pt2 python -m pytest
 ASE_WORKFLOWS_DFTD4_PYTHON=/path/to/env-with-pyscf-and-dftd4/bin/python python -m pytest
 ASE_WORKFLOWS_OPENMM_PYTHON=/path/to/openmm-env/bin/python python -m pytest
 ASE_WORKFLOWS_TORCHANI_PYTHON=/path/to/torchani-env/bin/python python -m pytest
@@ -86,6 +90,8 @@ ASE_WORKFLOWS_LAMMPS_EXECUTABLE=/path/to/lmp python -m pytest
 
 For the Quantum ESPRESSO integration tests, the UPF directory must contain
 `H.UPF` and `O.UPF`.
+The NequIP integration tests require a CPU-compiled model accepting silicon
+with model type `Si`; tests compare inference against the direct ASE calculator.
 The DFTB+ integration tests require a compatible Slater-Koster set containing
 H-H, H-O, O-H, and O-O parameters, such as mio-1-1.
 The ABINIT tests require compatible scalar-relativistic PBE PSP8 files named
@@ -228,6 +234,12 @@ ase-single-point --geometry crystal.cif --output crystal-matgl \
   --method M3GNet --basis none --charge 0 --multiplicity 1 \
   --matgl-model-dir /path/to/matgl-model --nprocs 1
 
+ase-single-point --geometry crystal.cif --output crystal-nequip \
+  --engine nequip --executable /path/to/nequip-env/bin/python \
+  --method NequIP --basis none --charge 0 --multiplicity 1 \
+  --nequip-model-path /path/to/model.nequip.pt2 \
+  --nequip-energy-units-to-ev 1 --nequip-length-units-to-angstrom 1 --nprocs 1
+
 ase-single-point --geometry water.xyz --output water-uma \
   --engine uma --executable /path/to/uma-env/bin/python \
   --method UMA --basis none --charge 0 --multiplicity 1 \
@@ -246,7 +258,7 @@ ase-single-point --geometry argon.xyz --output argon-lammps \
 
 Input must have exactly one geometry, explicit atoms including hydrogens, and
 finite coordinates. Inputs must be nonperiodic except for MACE-MP, CHGNet,
-OpenMM, UMA, and MatGL.
+OpenMM, UMA, MatGL, and NequIP.
 The method and basis must each be a single
 engine-specific token; arbitrary engine input blocks are not supported. For
 electronic-structure engines, charge is the total integer charge and
@@ -488,6 +500,51 @@ neighbor graph cause an error. CPU is the default; `--chgnet-device cuda`
 selects CUDA, and `--nprocs` sets PyTorch and BLAS/OpenMP thread counts.
 CHGNet uses float32 internally. Predictions can be unreliable outside the
 training domain; validate against appropriate references.
+
+NequIP uses a machine-learned potential, not an electronic-structure
+calculation. Install NequIP 0.19.3 through 0.19.x and ASE in the Python
+environment passed as `--executable`. Supply a **trusted** local compiled
+NequIP-framework model with `--nequip-model-path`; loading model files can
+execute code. This workflow does not download or validate the model. Check
+its provenance, license, supported elements, training domain, and units.
+The model must be compatible with the selected environment and device. For
+example, compile a checkpoint or package for CPU and ASE with:
+
+```bash
+OMP_NUM_THREADS=1 nequip-compile /path/to/model.ckpt /path/to/model.nequip.pt2 \
+  --device cpu --mode aotinductor --target ase
+```
+
+`--nequip-device cuda` selects CUDA; the compile-time and inference devices
+must match. AOTInductor models are sensitive to PyTorch and system
+compatibility, and CPU compiled kernels may use the thread count set at
+compilation. `--nprocs` sets runtime PyTorch and BLAS/OpenMP thread counts.
+See the [NequIP ASE guide](https://nequip.readthedocs.io/en/latest/integrations/ase.html)
+and [PyTorch compatibility notes](https://nequip.readthedocs.io/en/latest/guide/reference/pytorch_compatibility.html).
+TorchScript `.nequip.pth` models supported by the installed NequIP/PyTorch
+combination may also be used. Legacy NequIP releases are not supported.
+CPU integration was tested with an untrained NequIP model compiled with
+TorchScript, NequIP 0.19.3, and PyTorch 2.9.1; AOTInductor and CUDA were
+not tested.
+
+The two conversion factors are **required**: `--nequip-energy-units-to-ev`
+is eV per model energy unit, and `--nequip-length-units-to-angstrom` is
+Angstrom per model length unit. Use `1` for each only if the model was trained
+in eV and Angstrom. This workflow converts input coordinates and cell to model
+length units before inference and reports energy in eV. By default, model type
+names are assumed to be the same as chemical symbols. If they differ, specify
+`--nequip-species-map ELEMENT TYPE` once for every input element, for example
+`--nequip-species-map Si silicon`. Verify the mapping against the model; it
+cannot be inferred safely.
+
+Use `--method NequIP --basis none --charge 0 --multiplicity 1`. The basis,
+charge, and multiplicity are placeholders, not electronic-state controls.
+Periodic, partially periodic, and nonperiodic inputs are accepted; periodic
+inputs require a finite, full-rank cell. Constraints are rejected; initial
+charges, magnetic moments, tags, velocities, and input metadata are ignored.
+Accuracy depends on the checkpoint and cannot be inferred from its name.
+Validate predictions against appropriate references. Only energy is exposed,
+not forces, stress, or optimization.
 
 MatGL/M3GNet is a machine-learned potential, not an electronic-structure
 calculation. Install MatGL 4.1 or later and ASE in the Python environment
@@ -755,7 +812,7 @@ parameters and method are suitable for the system; use DFTB+ directly for
 additional methods and spin-polarized calculations.
 
 The output directory must not already exist. It contains engine input/output
-files, `geometry.xyz` (or `geometry.json` for MACE-MP, CHGNet, OpenMM, UMA, and MatGL), and `metadata.json` with the settings, ASE version, and
+files, `geometry.xyz` (or `geometry.json` for MACE-MP, CHGNet, OpenMM, UMA, MatGL, and NequIP), and `metadata.json` with the settings, ASE version, and
 energy in eV. Psi4 and PySCF also write input settings, calculator output,
 worker logs, and results, and record the worker's ASE and engine versions in
 metadata. PySCF also writes an SCF checkpoint. xTB writes `xtb.log` and
@@ -817,6 +874,9 @@ MatGL writes `geometry.json`, `matgl-input.json`, `matgl-result.json`, and
 files; metadata records the MatGL version and a combined fingerprint, computed
 as SHA-256 of their sorted, compact JSON checksum mapping. The model files
 are not copied.
+NequIP writes `geometry.json`, `nequip-input.json`, `nequip-result.json`, and
+`nequip-worker.log`; metadata records the NequIP version and compiled-model
+SHA-256. The model is not copied.
 When DFT-D4 is enabled, `dftd4-input.json`, `dftd4-result.json`, and
 `dftd4-worker.log` contain its settings and result. Metadata records the
 separate base and D4 energies, D4 package version, and resolved interpreter.
@@ -833,7 +893,7 @@ licensed files; handle and share it according to your VASP license.
 The engine may create additional files. Metadata is written last; failure can
 leave a partial directory without metadata. Gaussian and ORCA must report
 normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and LAMMPS; NWChem must report its timing
-marker, and the Psi4, PySCF, GPAW, MACE-OFF, MACE-MP, CHGNet, OpenMM, UMA, MatGL, and TorchANI Python calls must return successfully. PySCF,
+marker, and the Psi4, PySCF, GPAW, MACE-OFF, MACE-MP, CHGNet, OpenMM, UMA, MatGL, NequIP, and TorchANI Python calls must return successfully. PySCF,
 CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, ABINIT, FHI-aims, MOPAC, OpenMolcas, Dalton, CFOUR, and SIESTA must also converge their SCF calculations. All engines must return a
 finite energy, but these checks do not establish scientific validity. Check
 the original engine output and convergence.
@@ -918,6 +978,12 @@ Optionally set `uma_device` to `"cpu"` or `"cuda"`.
 For MatGL, set `engine="matgl"`, `method="M3GNet"`, `basis="none"`, and
 `matgl_model_dir` to a trusted local potential directory. Optionally set
 `matgl_device` to `"cpu"` or `"cuda"`.
+
+For NequIP, set `engine="nequip"`, `method="NequIP"`, `basis="none"`,
+`nequip_model_path` to a trusted compiled model, and the required
+`nequip_energy_units_to_ev` and `nequip_length_units_to_angstrom` factors.
+Optionally set `nequip_device` and `nequip_species_map` (a mapping of each
+input element to its model type).
 
 To apply DFT-D4 to a supported base calculation, set `dftd4_python` to the
 interpreter containing ASE and dftd4.
