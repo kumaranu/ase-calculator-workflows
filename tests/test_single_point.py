@@ -3439,6 +3439,197 @@ print(json.dumps({"energy": float(prediction["e"]) * len(atoms)}))
 
 
 @pytest.fixture
+def fake_deepmd(tmp_path, monkeypatch):
+    package = tmp_path / "deepmd"
+    package.mkdir()
+    (package / "__init__.py").write_text(
+        'import os\n__version__ = os.environ.get("FAKE_DEEPMD_VERSION", "3.2.1")\n'
+    )
+    (package / "calculator.py").write_text("""\
+import json
+import os
+from pathlib import Path
+from ase.calculators.calculator import Calculator, all_changes
+class Model:
+    has_spin = bool(os.environ.get("FAKE_DEEPMD_SPIN"))
+    has_efield = bool(os.environ.get("FAKE_DEEPMD_EFIELD"))
+    def get_dim_fparam(self):
+        return int(os.environ.get("FAKE_DEEPMD_FPARAM", "0"))
+    def get_dim_aparam(self):
+        return int(os.environ.get("FAKE_DEEPMD_APARAM", "0"))
+    def has_chg_spin_ebd(self):
+        return bool(os.environ.get("FAKE_DEEPMD_CHARGE_SPIN"))
+    def get_ntypes_spin(self):
+        return int(os.environ.get("FAKE_DEEPMD_LEGACY_SPIN", "0"))
+    def get_type_map(self):
+        return os.environ.get("FAKE_DEEPMD_TYPES", "Na,Cl").split(",")
+    def get_ntypes(self):
+        return 2
+class DP(Calculator):
+    implemented_properties = ["energy"]
+    def __init__(self, model, head=None):
+        super().__init__()
+        self.path, self.head, self.dp = model, head, Model()
+    def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        if os.environ.get("FAKE_DEEPMD_FAILURE"):
+            raise RuntimeError("simulated DeePMD failure")
+        if os.environ.get("FAKE_DEEPMD_CHANGE_MODEL"):
+            Path(self.path).write_text("changed")
+        Path("deepmd-recorded.json").write_text(json.dumps({
+            "path": self.path, "head": self.head, "symbols": atoms.get_chemical_symbols(),
+            "positions": atoms.positions.tolist(), "cell": atoms.cell.array.tolist(),
+            "pbc": atoms.pbc.tolist(), "info": atoms.info,
+            "charges": atoms.get_initial_charges().tolist(), "tags": atoms.get_tags().tolist(),
+            "environment": [os.environ.get(name) for name in
+                            ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+                             "DP_INTRA_OP_PARALLELISM_THREADS", "DP_INTER_OP_PARALLELISM_THREADS")],
+        }))
+        self.results["energy"] = float(os.environ.get("FAKE_DEEPMD_ENERGY", "-5.25"))
+""")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path), prepend=os.pathsep)
+
+
+@pytest.fixture
+def deepmd_model(tmp_path):
+    path = tmp_path / "deep model.pth"
+    path.write_text("trusted model")
+    return str(path)
+
+
+def deepmd_config(program, model, **overrides):
+    values = dict(method="DeePMD", basis="none", deepmd_model_path=model)
+    values.update(overrides)
+    return config("deepmd", program, **values)
+
+
+@pytest.mark.parametrize("pbc", [False, True])
+def test_deepmd_worker(tmp_path, fake_deepmd, deepmd_model, pbc):
+    atoms = Atoms("NaCl", positions=[[0.125, 0.4, 0.6], [1.2, 1.4, 1.6]],
+                  cell=[[3.125, 0.1, 0], [0, 3.5, 0.2], [0, 0, 4]], pbc=pbc)
+    atoms.info["charge"] = 99
+    atoms.set_initial_charges([0.3, -0.3])
+    atoms.set_tags([2, 3])
+    result = run_single_point(atoms, tmp_path / "run", deepmd_config(sys.executable, deepmd_model))
+    recorded = json.loads((result.output_dir / "deepmd-recorded.json").read_text())
+    assert recorded["path"] == deepmd_model and recorded["head"] is None
+    assert recorded["symbols"] == ["Na", "Cl"] and recorded["pbc"] == atoms.pbc.tolist()
+    assert recorded["positions"] == pytest.approx(atoms.positions, abs=1e-15)
+    assert recorded["cell"] == pytest.approx(atoms.cell.array, abs=1e-15)
+    assert recorded["info"] == {} and recorded["charges"] == [0, 0] and recorded["tags"] == [0, 0]
+    assert recorded["environment"] == ["2", "2", "2", "2", "1"]
+    assert atoms.info["charge"] == 99 and atoms.get_tags().tolist() == [2, 3] and atoms.calc is None
+    assert result.energy_ev == pytest.approx(-5.25)
+    metadata = json.loads(result.metadata.read_text())
+    raw = json.loads((result.output_dir / "deepmd-result.json").read_text())
+    assert raw["model_type_map"] == ["Na", "Cl"]
+    assert metadata["deepmd_version"] == "3.2.1"
+    assert metadata["deepmd_model_sha256"] == hashlib.sha256(Path(deepmd_model).read_bytes()).hexdigest()
+    assert metadata["settings"]["deepmd_model_path"] == deepmd_model
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "MACE"}, {"basis": "STO-3G"}, {"charge": 1}, {"multiplicity": 3},
+    {"deepmd_model_path": "missing"},
+])
+def test_deepmd_invalid_settings(tmp_path, deepmd_model, overrides):
+    with pytest.raises(ValueError):
+        run_single_point(Atoms("Na", cell=[3, 3, 3], pbc=True), tmp_path / "run",
+                         deepmd_config(sys.executable, deepmd_model, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+def test_deepmd_invalid_geometry_and_other_engine(tmp_path, deepmd_model):
+    output = tmp_path / "run"
+    atoms = Atoms("Na", cell=[3, 3, 3], pbc=[True, True, False])
+    with pytest.raises(ValueError, match="fully periodic or nonperiodic"):
+        run_single_point(atoms, output, deepmd_config(sys.executable, deepmd_model))
+    atoms.pbc = True
+    atoms.cell = [0, 0, 0]
+    with pytest.raises(ValueError, match="full-rank"):
+        run_single_point(atoms, output, deepmd_config(sys.executable, deepmd_model))
+    atoms.pbc = False
+    atoms.cell[0, 0] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        run_single_point(atoms, output, deepmd_config(sys.executable, deepmd_model))
+    atoms.cell = [5, 5, 5]
+    atoms.set_constraint(FixAtoms(indices=[0]))
+    with pytest.raises(ValueError, match="unconstrained"):
+        run_single_point(atoms, output, deepmd_config(sys.executable, deepmd_model))
+    with pytest.raises(ValueError, match="DeePMD-kit-specific"):
+        run_single_point(Atoms("H2"), output, config("pyscf", sys.executable, deepmd_model_path=deepmd_model))
+    unsupported = tmp_path / "model.json"
+    unsupported.write_text("{}")
+    with pytest.raises(ValueError, match="single-file"):
+        run_single_point(Atoms("Na"), output, deepmd_config(sys.executable, str(unsupported)))
+    Path(deepmd_model).write_text("")
+    with pytest.raises(ValueError, match="nonempty"):
+        run_single_point(Atoms("Na"), output, deepmd_config(sys.executable, deepmd_model))
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("variable,value,message", [
+    ("FAKE_DEEPMD_FAILURE", "1", "simulated DeePMD failure"),
+    ("FAKE_DEEPMD_ENERGY", "nan", "finite energy"),
+    ("FAKE_DEEPMD_CHANGE_MODEL", "1", "model changed"),
+    ("FAKE_DEEPMD_VERSION", "3.1.0", "3.2.1"),
+    ("FAKE_DEEPMD_VERSION", "3.3.0", "3.2.1"),
+    ("FAKE_DEEPMD_FPARAM", "1", "additional state inputs"),
+    ("FAKE_DEEPMD_APARAM", "1", "additional state inputs"),
+    ("FAKE_DEEPMD_SPIN", "1", "additional state inputs"),
+    ("FAKE_DEEPMD_LEGACY_SPIN", "1", "additional state inputs"),
+    ("FAKE_DEEPMD_CHARGE_SPIN", "1", "additional state inputs"),
+    ("FAKE_DEEPMD_EFIELD", "1", "additional state inputs"),
+    ("FAKE_DEEPMD_TYPES", "Na,Na", "type map"),
+    ("FAKE_DEEPMD_TYPES", "H,O", "type map"),
+])
+def test_deepmd_failure(tmp_path, fake_deepmd, deepmd_model, monkeypatch, variable, value, message):
+    monkeypatch.setenv(variable, value)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="DeePMD-kit worker failed"):
+        run_single_point(Atoms("Na"), output, deepmd_config(sys.executable, deepmd_model))
+    assert message in (output / "deepmd-worker.log").read_text()
+    assert not (output / "metadata.json").exists()
+
+
+def test_deepmd_cli(tmp_path, fake_deepmd, deepmd_model, capsys):
+    structure = tmp_path / "sodium.extxyz"
+    write(structure, Atoms("Na", cell=[3, 3, 3], pbc=True))
+    assert main(["--geometry", str(structure), "--output", str(tmp_path / "run"),
+                 "--engine", "deepmd", "--executable", sys.executable, "--method", "DeePMD",
+                 "--basis", "none", "--charge", "0", "--multiplicity", "1",
+                 "--deepmd-model-path", deepmd_model]) == 0
+    assert "Energy:" in capsys.readouterr().out
+    assert json.loads((tmp_path / "run" / "deepmd-recorded.json").read_text())["pbc"] == [True] * 3
+
+
+@pytest.mark.parametrize("pbc", [True, False])
+def test_installed_deepmd_matches_direct_calculation(tmp_path, pbc):
+    python = os.environ.get("ASE_WORKFLOWS_DEEPMD_PYTHON")
+    model = os.environ.get("ASE_WORKFLOWS_DEEPMD_MODEL")
+    if not python or not model:
+        pytest.skip("Set ASE_WORKFLOWS_DEEPMD_PYTHON and ASE_WORKFLOWS_DEEPMD_MODEL")
+    atoms = Atoms("H2O", positions=[[0, 0, 0], [0.76, 0.58, 0], [-0.76, 0.58, 0]],
+                  cell=[10] * 3, pbc=pbc)
+    result = run_single_point(atoms, tmp_path / "run", deepmd_config(python, model, nprocs=1))
+    direct = """
+import json
+from ase import Atoms
+from deepmd.calculator import DP
+atoms = Atoms("H2O", positions=[[0, 0, 0], [0.76, 0.58, 0], [-0.76, 0.58, 0]],
+              cell=[10] * 3, pbc=PBC)
+atoms.calc = DP(model=MODEL)
+print(json.dumps({"energy": atoms.get_potential_energy()}))
+""".replace("PBC", repr(pbc)).replace("MODEL", repr(str(Path(model).resolve())))
+    env = os.environ.copy()
+    env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1",
+               DP_INTRA_OP_PARALLELISM_THREADS="1", DP_INTER_OP_PARALLELISM_THREADS="1")
+    process = subprocess.run([python, "-c", direct], cwd=tmp_path, env=env, text=True,
+                             capture_output=True, check=True)
+    assert result.energy_ev == pytest.approx(json.loads(process.stdout.splitlines()[-1])["energy"], abs=1e-6)
+
+
+@pytest.fixture
 def fake_nequip(tmp_path, monkeypatch):
     package = tmp_path / "nequip"
     (package / "integrations").mkdir(parents=True)
