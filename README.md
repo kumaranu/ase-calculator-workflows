@@ -4,7 +4,7 @@ A standalone Python API and CLI for **single-point energies** using ASE
 geometries. The electronic-structure engines are Gaussian, ORCA, NWChem, Psi4,
 PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
 Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and Molpro.
-MACE-OFF23, TorchANI's ANI-2x, and AIMNet2 provide machine-learned molecular potentials;
+MACE-OFF23, TorchANI's ANI-2x, AIMNet2, and AceFF provide machine-learned molecular potentials;
 MACE-MP, CHGNet, MatGL/M3GNet, MatterSim, and ORB provide machine-learned materials potentials. FAIR-Chem
 UMA provides machine-learned potentials for molecules and materials. OpenMM,
 AMBER, and experimental GROMACS support evaluate user-parameterized molecular mechanics systems. NequIP and DeePMD-kit
@@ -51,7 +51,9 @@ an interpreter with NequIP 0.19.3 through 0.19.x and ASE, plus a compatible
 compiled model. DeePMD-kit requires an interpreter with DeePMD-kit 3.2.1
 through 3.2.x, ASE, a compatible backend, and a local model. AIMNet2 requires
 Python 3.11 or later with `aimnet` 0.2.6 through 0.2.x and ASE, and an
-official local model. OpenMM
+official local model.
+AceFF requires `acellera-tensornet==2.0.0`, ASE, and the official AceFF-2.0
+checkpoint in a separate Python environment. OpenMM
 requires an interpreter with `openmm` and ASE installed, plus a serialized
 OpenMM System. AMBER requires an interpreter with AmberTools `sander`,
 ParmEd, and ASE, plus a prepared AMBER topology.
@@ -94,6 +96,7 @@ ASE_WORKFLOWS_ORB_PYTHON=/path/to/orb-env/bin/python ASE_WORKFLOWS_ORB_MODEL=/pa
 ASE_WORKFLOWS_NEQUIP_PYTHON=/path/to/nequip-env/bin/python ASE_WORKFLOWS_NEQUIP_MODEL=/path/to/silicon.nequip.pt2 python -m pytest
 ASE_WORKFLOWS_DEEPMD_PYTHON=/path/to/deepmd-env/bin/python ASE_WORKFLOWS_DEEPMD_MODEL=/path/to/water.pth python -m pytest
 ASE_WORKFLOWS_AIMNET2_PYTHON=/path/to/aimnet-env/bin/python ASE_WORKFLOWS_AIMNET2_MODEL=/path/to/aimnet2_wb97m_d3_0.pt python -m pytest
+ASE_WORKFLOWS_ACEFF_PYTHON=/path/to/aceff-env/bin/python ASE_WORKFLOWS_ACEFF_MODEL=/path/to/aceff_v2.0.ckpt python -m pytest
 ASE_WORKFLOWS_DFTD4_PYTHON=/path/to/env-with-pyscf-and-dftd4/bin/python python -m pytest
 ASE_WORKFLOWS_OPENMM_PYTHON=/path/to/openmm-env/bin/python python -m pytest
 ASE_WORKFLOWS_TORCHANI_PYTHON=/path/to/torchani-env/bin/python python -m pytest
@@ -283,6 +286,11 @@ ase-single-point --geometry water.xyz --output water-aimnet2 \
   --engine aimnet2 --executable /path/to/aimnet-env/bin/python \
   --method AIMNet2 --basis none --charge 0 --multiplicity 1 \
   --aimnet2-model-path /path/to/aimnet2_wb97m_d3_0.pt --nprocs 1
+
+ase-single-point --geometry methane.xyz --output methane-aceff \
+  --engine aceff --executable /path/to/aceff-env/bin/python \
+  --method AceFF-2.0 --basis none --charge 0 --multiplicity 1 \
+  --aceff-model-path /path/to/aceff_v2.0.ckpt --nprocs 1
 
 ase-single-point --geometry water.xyz --output water-uma \
   --engine uma --executable /path/to/uma-env/bin/python \
@@ -562,6 +570,29 @@ neighbor graph cause an error. CPU is the default; `--chgnet-device cuda`
 selects CUDA, and `--nprocs` sets PyTorch and BLAS/OpenMP thread counts.
 CHGNet uses float32 internally. Predictions can be unreliable outside the
 training domain; validate against appropriate references.
+
+AceFF-2.0 is a molecular machine-learned potential, not an electronic-structure
+calculation. Install `acellera-tensornet==2.0.0` and ASE in the Python
+environment passed as `--executable`. Obtain the official
+[AceFF-2.0 checkpoint](https://huggingface.co/Acellera/AceFF-2.0) separately
+and supply it via `--aceff-model-path`. The workflow does not download the
+checkpoint and rejects files whose SHA-256 does not match the official model.
+The model loader deserializes checkpoints, so use only trusted files.
+
+Use `--method AceFF-2.0 --basis none` and the molecule's integer `--charge`
+between -2 and 2. This integration accepts only singlets with an even electron
+count, nonperiodic unconstrained geometries, at most 30 atoms, and elements
+H, B, C, N, O, F, Si, P, S, Cl, Br, and I. The 30-atom limit follows the
+training data rather than a model architecture limit. Basis is a placeholder;
+charge is passed to the model, while other input metadata, initial charges,
+magnetic moments, tags, and velocities are ignored. The model was trained
+on small drug-like molecules; validate predictions against appropriate
+references, particularly for systems outside the training domain. Atomic
+reference energies are included (`remove_ref_energy=False`), unlike the
+upstream calculator's default. CPU is the default; `--aceff-device cuda`
+selects CUDA and `--nprocs` sets PyTorch and BLAS/OpenMP thread counts. CPU
+testing used TensorNet 2.0.0 and PyTorch 2.8.0; CUDA has not been tested.
+Only energy is exposed, not forces or optimization.
 
 AIMNet2 is a molecular machine-learned potential, not an electronic-structure
 calculation. Install `aimnet[ase]>=0.2.6,<0.3` in a separate Python 3.11+
@@ -1126,6 +1157,9 @@ and `deepmd-worker.log`. The result records the model type map; metadata
 records the DeePMD-kit version and model SHA-256. The model is not copied.
 AIMNet2 writes `geometry.xyz`, `aimnet2-input.json`, `aimnet2-result.json`,
 and `aimnet2-worker.log`; metadata records its version and model SHA-256.
+AceFF writes `geometry.xyz`, `aceff-input.json`, `aceff-result.json`, and
+`aceff-worker.log`; metadata records the TensorNet package version and model
+SHA-256. The checkpoint is not copied.
 When DFT-D4 is enabled, `dftd4-input.json`, `dftd4-result.json`, and
 `dftd4-worker.log` contain its settings and result. Metadata records the
 separate base and D4 energies, D4 package version, and resolved interpreter.
@@ -1260,6 +1294,10 @@ and `deepmd_model_path` to a trusted local frozen model.
 For AIMNet2, set `engine="aimnet2"`, `method="AIMNet2"`, `basis="none"`,
 and `aimnet2_model_path` to an official model file. Optionally set
 `aimnet2_device` to `"cpu"` or `"cuda"`.
+
+For AceFF, set `engine="aceff"`, `method="AceFF-2.0"`, `basis="none"`,
+and `aceff_model_path` to the official checkpoint. Optionally set
+`aceff_device` to `"cpu"` or `"cuda"`.
 
 To apply DFT-D4 to a supported base calculation, set `dftd4_python` to the
 interpreter containing ASE and dftd4.
