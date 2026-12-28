@@ -3,7 +3,7 @@
 A standalone Python API and CLI for **single-point energies** using ASE
 geometries. The electronic-structure engines are Gaussian, ORCA, NWChem, Psi4,
 PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
-Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, SCM ADF, Molpro, LightAIMD, and FermiNet.
+Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, SCM ADF, PetaChem TeraChem, Molpro, LightAIMD, and FermiNet.
 MACE-OFF23, TorchANI's ANI-2x, AIMNet2, and AceFF provide machine-learned molecular potentials;
 MACE-MP, CHGNet, MatGL/M3GNet, MatterSim, ORB, and Matlantis PFP provide machine-learned materials potentials. FAIR-Chem
 UMA and eSEN provide machine-learned potentials for molecules and materials. OpenMM,
@@ -61,6 +61,8 @@ OpenMM System. AMBER requires an interpreter with AmberTools `sander`,
 ParmEd, and ASE, plus a prepared AMBER topology.
 LightAIMD requires its executable and a local Basis Set Exchange STO-3G JSON file.
 FermiNet requires a separate Python environment with FermiNet and ASE installed.
+TeraChem requires a licensed installation, its configured environment and an
+available compatible NVIDIA GPU.
 ADF requires a licensed AMS installation and a Python interpreter with SCM
 PLAMS and ASE, with the AMS environment configured.
 Matlantis requires subscription access and a Python environment with its
@@ -93,6 +95,7 @@ ASE_WORKFLOWS_OPENMOLCAS_EXECUTABLE=/path/to/pymolcas python -m pytest
 ASE_WORKFLOWS_DALTON_EXECUTABLE=/path/to/dalton python -m pytest
 ASE_WORKFLOWS_CFOUR_EXECUTABLE=/path/to/xcfour ASE_WORKFLOWS_CFOUR_GENBAS=/path/to/GENBAS python -m pytest
 ASE_WORKFLOWS_MOLPRO_EXECUTABLE=/path/to/molpro python -m pytest
+ASE_WORKFLOWS_TERACHEM_EXECUTABLE=/path/to/terachem python -m pytest tests/test_terachem.py
 ASE_WORKFLOWS_SIESTA_EXECUTABLE=/path/to/siesta ASE_WORKFLOWS_SIESTA_PSEUDOS=/path/to/psml-files python -m pytest
 ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_OFF_MODEL=/path/to/MACE-OFF23_small.model python -m pytest
 ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_MP_MODEL=/path/to/mace-mp.model python -m pytest
@@ -242,6 +245,10 @@ ase-single-point --geometry water.xyz --output water-cfour \
 
 ase-single-point --geometry water.xyz --output water-molpro \
   --engine molpro --executable /path/to/molpro --method HF --basis STO-3G \
+  --charge 0 --multiplicity 1 --nprocs 1
+
+ase-single-point --geometry water.xyz --output water-terachem \
+  --engine terachem --executable /path/to/terachem --method HF --basis STO-3G \
   --charge 0 --multiplicity 1 --nprocs 1
 
 ase-single-point --geometry water.xyz --output water-siesta \
@@ -495,6 +502,24 @@ are retained in `scratch/` inside the output directory. Since Dalton launchers
 may not quote paths safely, the resolved output and executable paths may contain
 only letters, digits, `/`, `.`, `_`, and `-` (no spaces). Inherited custom
 Dalton launcher, process-count, and output-file settings are ignored.
+
+[TeraChem](https://www.petachem.com/products.html) requires a licensed
+installation, its basis library, a compatible NVIDIA GPU and the environment
+configured as described in the [user guide](https://www.petachem.com/doc/userguide.pdf).
+This initial adapter supports only RHF/STO-3G for nonperiodic, unconstrained
+singlets containing H through Ne, with positive even electron count.
+Initial atomic charges, magnetic moments, velocities and cell are ignored.
+It requests double precision, an SCF DIIS threshold of 1e-6 and one GPU.
+`--nprocs 1` is required as a placeholder, not a GPU selector. The first
+visible GPU is used; set `CUDA_VISIBLE_DEVICES` before running to control
+visibility on shared systems. BLAS and OpenMP thread variables are set to one,
+but that is not a guarantee of total CPU usage.
+
+The adapter checks the reported method, electron count, SCF iteration error,
+final energy and completion marker. Its parser is based on the user guide's
+v1.9 output format and may reject other versions. It has only been tested
+with a simulated executable, not licensed TeraChem. Inspect the output and
+verify convergence independently.
 
 Molpro requires a separately installed and licensed `molpro` launcher and
 basis library. This initial adapter supports RHF (`--method HF`) with STO-3G,
@@ -1283,6 +1308,8 @@ metadata records its version. Handle the basis library according to its license.
 Molpro writes `calculation.inp`, `calculation.out`, and
 `molpro-launcher.log`, along with its scratch and wavefunction files;
 metadata records the Molpro version.
+TeraChem writes `geometry.xyz`, `terachem.in`, `terachem.log`, and scratch
+files; metadata records the TeraChem version.
 SIESTA writes `siesta.fdf`, `siesta.log`, and copies the PSML files as
 `ELEMENT.psml`; metadata records its version. Handle the copies according to
 their licenses.
@@ -1355,9 +1382,9 @@ pseudopotential paths. Its output includes a `POTCAR` assembled from your
 licensed files; handle and share it according to your VASP license.
 The engine may create additional files. Metadata is written last; failure can
 leave a partial directory without metadata. Gaussian and ORCA must report
-normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and LAMMPS; Molpro must report completed RHF output; NWChem must report its timing
+normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and LAMMPS; Molpro and TeraChem must report completed RHF output; NWChem must report its timing
 marker, and the Psi4, PySCF, GPAW, MACE-OFF, MACE-MP, CHGNet, OpenMM, UMA, MatGL, NequIP, DeePMD-kit, AIMNet2, and TorchANI Python calls must return successfully. PySCF,
-CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, ABINIT, FHI-aims, MOPAC, OpenMolcas, Dalton, CFOUR, Molpro, and SIESTA must also converge their SCF calculations. All engines must return a
+CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, ABINIT, FHI-aims, MOPAC, OpenMolcas, Dalton, CFOUR, Molpro, TeraChem, and SIESTA must also converge their SCF calculations. All engines must return a
 finite energy, but these checks do not establish scientific validity. Check
 the original engine output and convergence.
 
@@ -1421,6 +1448,9 @@ basis library as `cfour_genbas` to `SinglePointConfig`.
 
 For Molpro, set `engine="molpro"`, `method="HF"`, and supply the Molpro
 launcher and a supported basis.
+
+For TeraChem, set `engine="terachem"`, `method="HF"`, `basis="STO-3G"`,
+and supply the configured TeraChem executable.
 
 For SIESTA, set `engine="siesta"` and supply `siesta_vacuum` (Angstrom),
 `siesta_mesh_cutoff` (Ry), and `siesta_pseudopotentials` (a dictionary
