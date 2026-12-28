@@ -15,8 +15,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run a single-point calculation.")
     parser.add_argument("--geometry", required=True, help="Single geometry in an ASE-supported format")
     parser.add_argument("--output", required=True, help="New output directory")
-    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl"))
-    parser.add_argument("--executable", required=True, help="Engine executable, or Python interpreter for Psi4/PySCF/GPAW/MACE/TorchANI/CHGNet/OpenMM/UMA/MatGL")
+    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "nequip"))
+    parser.add_argument("--executable", required=True, help="Engine executable, or Python interpreter for Psi4/PySCF/GPAW/MACE/TorchANI/CHGNet/OpenMM/UMA/MatGL/NequIP")
     parser.add_argument("--method", required=True, help="Engine-specific method, e.g. B3LYP")
     parser.add_argument("--basis", required=True, help="Engine-specific basis, e.g. def2-SVP")
     parser.add_argument("--charge", required=True, type=int)
@@ -67,6 +67,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dftd4-python", help="Python interpreter with ASE and dftd4; enables DFT-D4 correction")
     parser.add_argument("--matgl-model-dir", help="Path to a trusted local MatGL M3GNet potential directory")
     parser.add_argument("--matgl-device", choices=("cpu", "cuda"), help="MatGL inference device (default: cpu)")
+    parser.add_argument("--nequip-model-path", help="Path to a trusted local compiled NequIP model")
+    parser.add_argument("--nequip-device", choices=("cpu", "cuda"), help="NequIP inference device (default: cpu)")
+    parser.add_argument("--nequip-energy-units-to-ev", type=float, help="eV per model energy unit")
+    parser.add_argument("--nequip-length-units-to-angstrom", type=float, help="Angstrom per model length unit")
+    parser.add_argument("--nequip-species-map", nargs=2, action="append", metavar=("ELEMENT", "TYPE"),
+                        help="Map each input element to its model type; default assumes identical names")
     args = parser.parse_args(argv)
     try:
         pseudos = args.espresso_pseudopotential
@@ -81,6 +87,9 @@ def main(argv: list[str] | None = None) -> int:
         siesta_pseudos = args.siesta_pseudopotential
         if siesta_pseudos is not None and len(dict(siesta_pseudos)) != len(siesta_pseudos):
             raise ValueError("Specify each SIESTA element only once.")
+        nequip_mapping = args.nequip_species_map
+        if nequip_mapping is not None and len(dict(nequip_mapping)) != len(nequip_mapping):
+            raise ValueError("Specify each NequIP element only once.")
         config = SinglePointConfig(
             args.engine, args.method, args.basis, args.charge,
             args.multiplicity, args.executable, args.nprocs,
@@ -110,6 +119,10 @@ def main(argv: list[str] | None = None) -> int:
             uma_model_path=args.uma_model_path, uma_task=args.uma_task, uma_device=args.uma_device,
             dftd4_python=args.dftd4_python,
             matgl_model_dir=args.matgl_model_dir, matgl_device=args.matgl_device,
+            nequip_model_path=args.nequip_model_path, nequip_device=args.nequip_device,
+            nequip_energy_units_to_ev=args.nequip_energy_units_to_ev,
+            nequip_length_units_to_angstrom=args.nequip_length_units_to_angstrom,
+            nequip_species_map=dict(nequip_mapping) if nequip_mapping is not None else None,
         )
         result = run_single_point(read_geometry(args.geometry), args.output, config)
     except (ValueError, OSError, RuntimeError, CalculatorError, CalledProcessError) as exc:
