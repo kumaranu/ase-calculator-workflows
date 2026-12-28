@@ -3439,6 +3439,220 @@ print(json.dumps({"energy": float(prediction["e"]) * len(atoms)}))
 
 
 @pytest.fixture
+def fake_matgl(tmp_path, monkeypatch):
+    package = tmp_path / "matgl"
+    (package / "apps").mkdir(parents=True)
+    (package / "ext").mkdir()
+    (package / "apps" / "__init__.py").write_text("")
+    (package / "ext" / "__init__.py").write_text("")
+    (package / "models.py").write_text("class M3GNet: pass\n")
+    (package / "apps" / "pes.py").write_text("""\
+from matgl.models import M3GNet
+class Potential:
+    def __init__(self, path):
+        self.path = path
+        self.model = M3GNet()
+    def to(self, device):
+        self.device = device
+        return self
+    def eval(self):
+        self.evaluating = True
+        return self
+""")
+    (package / "__init__.py").write_text("""\
+import os
+from matgl.apps.pes import Potential
+__version__ = os.environ.get("FAKE_MATGL_VERSION", "4.2.0")
+def load_model(path):
+    if os.environ.get("FAKE_MATGL_WRONG_MODEL"):
+        return object()
+    return Potential(path)
+""")
+    (package / "ext" / "ase.py").write_text("""\
+import json
+import os
+from pathlib import Path
+from ase.calculators.calculator import Calculator, all_changes
+class PESCalculator(Calculator):
+    implemented_properties = ["energy"]
+    def __init__(self, potential, stress_unit):
+        super().__init__()
+        self.potential, self.stress_unit = potential, stress_unit
+    def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        if os.environ.get("FAKE_MATGL_FAILURE"):
+            raise RuntimeError("simulated MatGL failure")
+        if os.environ.get("FAKE_MATGL_CHANGE_MODEL"):
+            (Path(self.potential.path) / "state.pt").write_text("changed")
+        Path("matgl-recorded.json").write_text(json.dumps({
+            "path": self.potential.path, "device": self.potential.device,
+            "evaluating": self.potential.evaluating, "stress_unit": self.stress_unit,
+            "symbols": atoms.get_chemical_symbols(), "positions": atoms.positions.tolist(),
+            "cell": atoms.cell.array.tolist(), "pbc": atoms.pbc.tolist(), "info": atoms.info,
+            "charges": atoms.get_initial_charges().tolist(), "tags": atoms.get_tags().tolist(),
+            "threads": os.environ["FAKE_TORCH_THREADS"],
+            "environment": [os.environ.get(name) for name in
+                            ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
+        }))
+        self.results["energy"] = float(os.environ.get("FAKE_MATGL_ENERGY", "-5.25"))
+""")
+    (tmp_path / "torch.py").write_text("""\
+import os
+def set_num_threads(count):
+    os.environ["FAKE_TORCH_THREADS"] = str(count)
+""")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path), prepend=os.pathsep)
+
+
+@pytest.fixture
+def matgl_model(tmp_path):
+    directory = tmp_path / "model with spaces"
+    directory.mkdir()
+    for name in ("model.json", "model.pt", "state.pt"):
+        (directory / name).write_text(name)
+    return str(directory)
+
+
+def matgl_config(program, model, **overrides):
+    values = dict(method="M3GNet", basis="none", matgl_model_dir=model)
+    values.update(overrides)
+    return config("matgl", program, **values)
+
+
+@pytest.mark.parametrize("pbc,device", [
+    (False, None), (True, "cpu"), ([True, True, False], "cuda"),
+])
+def test_matgl_worker(tmp_path, fake_matgl, matgl_model, pbc, device):
+    atoms = Atoms("Na", positions=[[0.123456789012345, 0.4, 0.6]],
+                  cell=[[3.123456789012345, 0.1, 0], [0, 3.5, 0.2], [0, 0, 4]], pbc=pbc)
+    atoms.info["charge"] = 99
+    atoms.set_initial_charges([0.3])
+    atoms.set_tags([2])
+    result = run_single_point(atoms, tmp_path / "run", matgl_config(
+        sys.executable, matgl_model, matgl_device=device))
+    recorded = json.loads((result.output_dir / "matgl-recorded.json").read_text())
+    assert recorded["path"] == matgl_model and recorded["device"] == (device or "cpu")
+    assert recorded["evaluating"] is True and recorded["stress_unit"] == "eV/A3"
+    assert recorded["symbols"] == ["Na"] and recorded["pbc"] == atoms.pbc.tolist()
+    assert recorded["positions"] == pytest.approx(atoms.positions, abs=1e-15)
+    assert recorded["cell"] == pytest.approx(atoms.cell.array, abs=1e-15)
+    assert recorded["info"] == {} and recorded["charges"] == [0] and recorded["tags"] == [0]
+    assert recorded["threads"] == "2" and recorded["environment"] == ["2"] * 3
+    assert atoms.info["charge"] == 99 and atoms.get_tags().tolist() == [2] and atoms.calc is None
+    assert result.energy_ev == pytest.approx(-5.25)
+    metadata = json.loads(result.metadata.read_text())
+    raw = json.loads((result.output_dir / "matgl-result.json").read_text())
+    assert metadata["matgl_version"] == "4.2.0"
+    assert raw["model_files_sha256"] == {
+        name: hashlib.sha256((Path(matgl_model) / name).read_bytes()).hexdigest()
+        for name in ("model.json", "model.pt", "state.pt")
+    }
+    fingerprint = hashlib.sha256(json.dumps(
+        raw["model_files_sha256"], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    assert metadata["matgl_model_sha256"] == fingerprint
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "MACE-MP"}, {"basis": "STO-3G"}, {"charge": 1}, {"multiplicity": 3},
+    {"matgl_device": "gpu"}, {"matgl_model_dir": "missing"},
+])
+def test_matgl_invalid_settings(tmp_path, matgl_model, overrides):
+    with pytest.raises(ValueError):
+        run_single_point(Atoms("Na", cell=[3, 3, 3], pbc=True), tmp_path / "run",
+                         matgl_config(sys.executable, matgl_model, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+@pytest.mark.parametrize("name", ["model.json", "model.pt", "state.pt"])
+def test_matgl_missing_or_empty_model_file(tmp_path, matgl_model, name):
+    path = Path(matgl_model) / name
+    path.unlink()
+    for empty in (False, True):
+        if empty:
+            path.touch()
+        with pytest.raises(ValueError, match=name):
+            run_single_point(Atoms("Na"), tmp_path / "run", matgl_config(sys.executable, matgl_model))
+    assert not (tmp_path / "run").exists()
+
+
+def test_matgl_invalid_geometry_and_other_engine(tmp_path, matgl_model):
+    output = tmp_path / "run"
+    atoms = Atoms("Na", pbc=True)
+    with pytest.raises(ValueError, match="full-rank"):
+        run_single_point(atoms, output, matgl_config(sys.executable, matgl_model))
+    atoms.pbc = False
+    atoms.cell[0, 0] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        run_single_point(atoms, output, matgl_config(sys.executable, matgl_model))
+    atoms.cell = [5, 5, 5]
+    atoms.set_constraint(FixAtoms(indices=[0]))
+    with pytest.raises(ValueError, match="unconstrained"):
+        run_single_point(atoms, output, matgl_config(sys.executable, matgl_model))
+    with pytest.raises(ValueError, match="MatGL-specific"):
+        run_single_point(Atoms("H2"), output, config("pyscf", sys.executable, matgl_device="cpu"))
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("variable,value,message", [
+    ("FAKE_MATGL_FAILURE", "1", "simulated MatGL failure"),
+    ("FAKE_MATGL_ENERGY", "nan", "finite energy"),
+    ("FAKE_MATGL_CHANGE_MODEL", "1", "model files changed"),
+    ("FAKE_MATGL_WRONG_MODEL", "1", "M3GNet model"),
+    ("FAKE_MATGL_VERSION", "3.0", "4.1 or later"),
+])
+def test_matgl_failure(tmp_path, fake_matgl, matgl_model, monkeypatch, variable, value, message):
+    monkeypatch.setenv(variable, value)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="MatGL worker failed"):
+        run_single_point(Atoms("Na"), output, matgl_config(sys.executable, matgl_model))
+    assert message in (output / "matgl-worker.log").read_text()
+    assert not (output / "metadata.json").exists()
+
+
+def test_matgl_cli(tmp_path, fake_matgl, matgl_model, capsys):
+    structure = tmp_path / "sodium.extxyz"
+    write(structure, Atoms("Na", cell=[3, 3, 3], pbc=True))
+    assert main(["--geometry", str(structure), "--output", str(tmp_path / "run"),
+                 "--engine", "matgl", "--executable", sys.executable, "--method", "M3GNet",
+                 "--basis", "none", "--charge", "0", "--multiplicity", "1",
+                 "--matgl-model-dir", matgl_model]) == 0
+    assert "Energy:" in capsys.readouterr().out
+    assert json.loads((tmp_path / "run" / "matgl-recorded.json").read_text())["pbc"] == [True] * 3
+
+
+@pytest.mark.parametrize("symbols,positions,cell,pbc", [
+    ("Si2", [[0, 0, 0], [1.3575, 1.3575, 1.3575]], [5.43] * 3, True),
+    ("Li2O", [[0, 0, 0], [2, 2, 2], [1, 1, 1]], [5] * 3, [True, True, False]),
+    ("H2O", [[0, 0, 0], [0.76, 0.58, 0], [-0.76, 0.58, 0]], [0] * 3, False),
+])
+def test_installed_matgl_matches_direct_calculation(tmp_path, symbols, positions, cell, pbc):
+    python = os.environ.get("ASE_WORKFLOWS_MATGL_PYTHON")
+    model = os.environ.get("ASE_WORKFLOWS_MATGL_MODEL")
+    if not python or not model:
+        pytest.skip("Set ASE_WORKFLOWS_MATGL_PYTHON and ASE_WORKFLOWS_MATGL_MODEL")
+    atoms = Atoms(symbols, positions=positions, cell=cell, pbc=pbc)
+    result = run_single_point(atoms, tmp_path / "run", matgl_config(python, model, nprocs=1))
+    direct = """
+import json
+from ase import Atoms
+import matgl
+from matgl.ext.ase import PESCalculator
+import torch
+torch.set_num_threads(1)
+atoms = Atoms(SYMBOLS, positions=POSITIONS, cell=CELL, pbc=PBC)
+potential = matgl.load_model(MODEL).to("cpu").eval()
+atoms.calc = PESCalculator(potential, stress_unit="eV/A3")
+print(json.dumps({"energy": atoms.get_potential_energy()}))
+""".replace("SYMBOLS", repr(symbols)).replace("POSITIONS", repr(positions)).replace(
+        "CELL", repr(cell)).replace("PBC", repr(pbc)).replace("MODEL", repr(str(Path(model).resolve())))
+    env = os.environ.copy()
+    env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    process = subprocess.run([python, "-c", direct], cwd=tmp_path, env=env, text=True,
+                             capture_output=True, check=True)
+    assert result.energy_ev == pytest.approx(json.loads(process.stdout.splitlines()[-1])["energy"], abs=1e-6)
+
+
+@pytest.fixture
 def fake_uma(tmp_path, monkeypatch):
     package = tmp_path / "fairchem" / "core"
     (package / "units" / "mlip_unit").mkdir(parents=True)

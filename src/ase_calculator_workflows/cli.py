@@ -15,8 +15,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run a single-point calculation.")
     parser.add_argument("--geometry", required=True, help="Single geometry in an ASE-supported format")
     parser.add_argument("--output", required=True, help="New output directory")
-    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma"))
-    parser.add_argument("--executable", required=True, help="Engine executable, or Python interpreter for Psi4/PySCF/GPAW/MACE/TorchANI/CHGNet/OpenMM/UMA")
+    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl"))
+    parser.add_argument("--executable", required=True, help="Engine executable, or Python interpreter for Psi4/PySCF/GPAW/MACE/TorchANI/CHGNet/OpenMM/UMA/MatGL")
     parser.add_argument("--method", required=True, help="Engine-specific method, e.g. B3LYP")
     parser.add_argument("--basis", required=True, help="Engine-specific basis, e.g. def2-SVP")
     parser.add_argument("--charge", required=True, type=int)
@@ -65,6 +65,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="UMA task matching the application and checkpoint")
     parser.add_argument("--uma-device", choices=("cpu", "cuda"), help="UMA inference device (default: cpu)")
     parser.add_argument("--dftd4-python", help="Python interpreter with ASE and dftd4; enables DFT-D4 correction")
+    parser.add_argument("--matgl-model-dir", help="Path to a trusted local MatGL M3GNet potential directory")
+    parser.add_argument("--matgl-device", choices=("cpu", "cuda"), help="MatGL inference device (default: cpu)")
     args = parser.parse_args(argv)
     try:
         pseudos = args.espresso_pseudopotential
@@ -107,6 +109,7 @@ def main(argv: list[str] | None = None) -> int:
             openmm_system_path=args.openmm_system_path, openmm_platform=args.openmm_platform,
             uma_model_path=args.uma_model_path, uma_task=args.uma_task, uma_device=args.uma_device,
             dftd4_python=args.dftd4_python,
+            matgl_model_dir=args.matgl_model_dir, matgl_device=args.matgl_device,
         )
         result = run_single_point(read_geometry(args.geometry), args.output, config)
     except (ValueError, OSError, RuntimeError, CalculatorError, CalledProcessError) as exc:

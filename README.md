@@ -5,7 +5,7 @@ geometries. The electronic-structure engines are Gaussian, ORCA, NWChem, Psi4,
 PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
 Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, and SIESTA.
 MACE-OFF23 and TorchANI's ANI-2x provide machine-learned molecular potentials;
-MACE-MP and CHGNet provide machine-learned materials potentials. FAIR-Chem
+MACE-MP, CHGNet, and MatGL/M3GNet provide machine-learned materials potentials. FAIR-Chem
 UMA provides machine-learned potentials for molecules and materials. OpenMM
 evaluates user-parameterized molecular mechanics systems. LAMMPS
 supports a classical Lennard-Jones model for single-element atomic clusters.
@@ -41,7 +41,8 @@ is not the Psi4 command-line executable. MACE-OFF and MACE-MP require a Python
 interpreter with ASE and `mace-torch` installed and a separate local model
 checkpoint. TorchANI requires an interpreter with ASE, PyTorch, and `torchani`.
 CHGNet requires an interpreter with `chgnet` and ASE installed. UMA requires
-`fairchem-core` and ASE, plus a local UMA checkpoint. OpenMM
+`fairchem-core` and ASE, plus a local UMA checkpoint. MatGL requires an
+interpreter with MatGL and ASE, plus a local M3GNet potential. OpenMM
 requires an interpreter with `openmm` and ASE installed, plus a serialized
 OpenMM System.
 Tests normally use simulated engines.
@@ -76,6 +77,7 @@ ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_OFF_MO
 ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_MP_MODEL=/path/to/mace-mp.model python -m pytest
 ASE_WORKFLOWS_CHGNET_PYTHON=/path/to/chgnet-env/bin/python python -m pytest
 ASE_WORKFLOWS_UMA_PYTHON=/path/to/uma-env/bin/python ASE_WORKFLOWS_UMA_MODEL=/path/to/uma.pt python -m pytest
+ASE_WORKFLOWS_MATGL_PYTHON=/path/to/matgl-env/bin/python ASE_WORKFLOWS_MATGL_MODEL=/path/to/matgl-model python -m pytest
 ASE_WORKFLOWS_DFTD4_PYTHON=/path/to/env-with-pyscf-and-dftd4/bin/python python -m pytest
 ASE_WORKFLOWS_OPENMM_PYTHON=/path/to/openmm-env/bin/python python -m pytest
 ASE_WORKFLOWS_TORCHANI_PYTHON=/path/to/torchani-env/bin/python python -m pytest
@@ -221,6 +223,11 @@ ase-single-point --geometry crystal.cif --output crystal-chgnet \
   --engine chgnet --executable /path/to/chgnet-env/bin/python \
   --method CHGNet --basis none --charge 0 --multiplicity 1 --nprocs 1
 
+ase-single-point --geometry crystal.cif --output crystal-matgl \
+  --engine matgl --executable /path/to/matgl-env/bin/python \
+  --method M3GNet --basis none --charge 0 --multiplicity 1 \
+  --matgl-model-dir /path/to/matgl-model --nprocs 1
+
 ase-single-point --geometry water.xyz --output water-uma \
   --engine uma --executable /path/to/uma-env/bin/python \
   --method UMA --basis none --charge 0 --multiplicity 1 \
@@ -239,7 +246,7 @@ ase-single-point --geometry argon.xyz --output argon-lammps \
 
 Input must have exactly one geometry, explicit atoms including hydrogens, and
 finite coordinates. Inputs must be nonperiodic except for MACE-MP, CHGNet,
-OpenMM, and UMA.
+OpenMM, UMA, and MatGL.
 The method and basis must each be a single
 engine-specific token; arbitrary engine input blocks are not supported. For
 electronic-structure engines, charge is the total integer charge and
@@ -482,6 +489,33 @@ selects CUDA, and `--nprocs` sets PyTorch and BLAS/OpenMP thread counts.
 CHGNet uses float32 internally. Predictions can be unreliable outside the
 training domain; validate against appropriate references.
 
+MatGL/M3GNet is a machine-learned potential, not an electronic-structure
+calculation. Install MatGL 4.1 or later and ASE in the Python environment
+passed as `--executable`. Supply a compatible, local M3GNet **potential**
+directory containing `model.json`, `model.pt`, and `state.pt` with
+`--matgl-model-dir`; property-prediction models are not supported. Obtain the
+files separately, for example from the
+[M3GNet-PES-MatPES-PBE-2025.2 model](https://huggingface.co/materialyze/M3GNet-PES-MatPES-PBE-2025.2).
+The workflow does not download them. Verify the model's terms and use only
+trusted files. MatGL 3 changed its backend and message passing; old DGL and
+other legacy weights are not interchangeable with current weights. This
+workflow cannot establish whether a checkpoint was trained with the correct
+implementation; check the model's requirements and provenance. CPU testing
+used the linked model, MatGL 4.2.0, PyTorch 2.9.1, and PyG 2.8.1. CUDA has
+not been tested.
+
+Use `--method M3GNet --basis none --charge 0 --multiplicity 1`; basis,
+charge, and multiplicity are placeholders, not electronic-state controls.
+Periodic, partially periodic, and nonperiodic geometries are accepted;
+periodic inputs require a finite, full-rank cell. Constraints are rejected.
+Initial charges, magnetic moments, tags, velocities, and input metadata are
+ignored. CPU is the default; `--matgl-device cuda` selects CUDA and `--nprocs`
+sets PyTorch and BLAS/OpenMP thread counts. Element support and prediction
+accuracy depend on the checkpoint. The linked potential was trained for
+materials, so molecular and out-of-domain predictions require particular
+care. Validate against appropriate references. Only energy is exposed, not
+forces, stress, or optimization.
+
 FAIR-Chem UMA is a machine-learned potential, not an electronic-structure
 calculation. Install `fairchem-core` and ASE in the Python environment passed
 as `--executable`; this integration uses the `single_point` inference mode
@@ -721,7 +755,7 @@ parameters and method are suitable for the system; use DFTB+ directly for
 additional methods and spin-polarized calculations.
 
 The output directory must not already exist. It contains engine input/output
-files, `geometry.xyz` (or `geometry.json` for MACE-MP, CHGNet, OpenMM, and UMA), and `metadata.json` with the settings, ASE version, and
+files, `geometry.xyz` (or `geometry.json` for MACE-MP, CHGNet, OpenMM, UMA, and MatGL), and `metadata.json` with the settings, ASE version, and
 energy in eV. Psi4 and PySCF also write input settings, calculator output,
 worker logs, and results, and record the worker's ASE and engine versions in
 metadata. PySCF also writes an SCF checkpoint. xTB writes `xtb.log` and
@@ -778,6 +812,11 @@ checksum of the System XML bytes used. The System XML is not copied.
 UMA writes `geometry.json`, `uma-input.json`, `uma-result.json`, and
 `uma-worker.log`; metadata records the FAIR-Chem version and checkpoint
 SHA-256. The checkpoint is not copied.
+MatGL writes `geometry.json`, `matgl-input.json`, `matgl-result.json`, and
+`matgl-worker.log`. The result records SHA-256 checksums for all three model
+files; metadata records the MatGL version and a combined fingerprint, computed
+as SHA-256 of their sorted, compact JSON checksum mapping. The model files
+are not copied.
 When DFT-D4 is enabled, `dftd4-input.json`, `dftd4-result.json`, and
 `dftd4-worker.log` contain its settings and result. Metadata records the
 separate base and D4 energies, D4 package version, and resolved interpreter.
@@ -794,7 +833,7 @@ licensed files; handle and share it according to your VASP license.
 The engine may create additional files. Metadata is written last; failure can
 leave a partial directory without metadata. Gaussian and ORCA must report
 normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and LAMMPS; NWChem must report its timing
-marker, and the Psi4, PySCF, GPAW, MACE-OFF, MACE-MP, CHGNet, OpenMM, UMA, and TorchANI Python calls must return successfully. PySCF,
+marker, and the Psi4, PySCF, GPAW, MACE-OFF, MACE-MP, CHGNet, OpenMM, UMA, MatGL, and TorchANI Python calls must return successfully. PySCF,
 CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, ABINIT, FHI-aims, MOPAC, OpenMolcas, Dalton, CFOUR, and SIESTA must also converge their SCF calculations. All engines must return a
 finite energy, but these checks do not establish scientific validity. Check
 the original engine output and convergence.
@@ -875,6 +914,10 @@ For OpenMM, set `engine="openmm"`, `method="OpenMM"`, `basis="none"`, and
 For UMA, set `engine="uma"`, `method="UMA"`, `basis="none"`,
 `uma_model_path` to a trusted checkpoint, and `uma_task` to the desired task.
 Optionally set `uma_device` to `"cpu"` or `"cuda"`.
+
+For MatGL, set `engine="matgl"`, `method="M3GNet"`, `basis="none"`, and
+`matgl_model_dir` to a trusted local potential directory. Optionally set
+`matgl_device` to `"cpu"` or `"cuda"`.
 
 To apply DFT-D4 to a supported base calculation, set `dftd4_python` to the
 interpreter containing ASE and dftd4.
