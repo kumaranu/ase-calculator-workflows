@@ -3,7 +3,7 @@
 A standalone Python API and CLI for **single-point energies** using ASE
 geometries. The electronic-structure engines are Gaussian, ORCA, NWChem, Psi4,
 PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
-Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, Molpro, LightAIMD, and FermiNet.
+Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, SCM ADF, Molpro, LightAIMD, and FermiNet.
 MACE-OFF23, TorchANI's ANI-2x, AIMNet2, and AceFF provide machine-learned molecular potentials;
 MACE-MP, CHGNet, MatGL/M3GNet, MatterSim, ORB, and Matlantis PFP provide machine-learned materials potentials. FAIR-Chem
 UMA and eSEN provide machine-learned potentials for molecules and materials. OpenMM,
@@ -61,6 +61,8 @@ OpenMM System. AMBER requires an interpreter with AmberTools `sander`,
 ParmEd, and ASE, plus a prepared AMBER topology.
 LightAIMD requires its executable and a local Basis Set Exchange STO-3G JSON file.
 FermiNet requires a separate Python environment with FermiNet and ASE installed.
+ADF requires a licensed AMS installation and a Python interpreter with SCM
+PLAMS and ASE, with the AMS environment configured.
 Matlantis requires subscription access and a Python environment with its
 `pfp_api_client` and ASE; it is a remote service.
 Tests normally use simulated engines.
@@ -99,6 +101,7 @@ ASE_WORKFLOWS_UMA_PYTHON=/path/to/uma-env/bin/python ASE_WORKFLOWS_UMA_MODEL=/pa
 ASE_WORKFLOWS_ESEN_PYTHON=/path/to/fairchem-env/bin/python ASE_WORKFLOWS_ESEN_MODEL=/path/to/esen_sm_conserving_all.pt python -m pytest
 ASE_WORKFLOWS_LIGHTAIMD_EXECUTABLE=/path/to/lightaimd ASE_WORKFLOWS_LIGHTAIMD_BASIS=/path/to/sto-3g.json python -m pytest
 ASE_WORKFLOWS_FERMINET_PYTHON=/path/to/ferminet-env/bin/python python -m pytest
+ASE_WORKFLOWS_ADF_PYTHON=/path/to/ams-python python -m pytest tests/test_adf.py
 ASE_WORKFLOWS_MATGL_PYTHON=/path/to/matgl-env/bin/python ASE_WORKFLOWS_MATGL_MODEL=/path/to/matgl-model python -m pytest
 ASE_WORKFLOWS_MATTERSIM_PYTHON=/path/to/mattersim-env/bin/python ASE_WORKFLOWS_MATTERSIM_MODEL=/path/to/mattersim.pth python -m pytest
 ASE_WORKFLOWS_ORB_PYTHON=/path/to/orb-env/bin/python ASE_WORKFLOWS_ORB_MODEL=/path/to/orb-v3.ckpt python -m pytest
@@ -327,6 +330,10 @@ ase-single-point --geometry water.xyz --output water-ferminet \
   --method FermiNet --basis sto-3g --charge 0 --multiplicity 1 \
   --ferminet-iterations 10000 --ferminet-batch-size 256 \
   --ferminet-pretrain-iterations 1000
+
+ase-single-point --geometry water.xyz --output water-adf \
+  --engine adf --executable /path/to/ams-python \
+  --method PBE --basis TZP --charge 0 --multiplicity 1 --nprocs 1
 
 ase-single-point --geometry crystal.extxyz --output crystal-matlantis \
   --engine matlantis --executable /path/to/matlantis-python \
@@ -774,6 +781,27 @@ despite its name, `inf` is not mathematically unlimited. The model was trained
 on bulk materials and may be inaccurate outside its training domain. Validate
 results independently. Only energy is exposed, not forces, stress, or
 optimization.
+
+[SCM ADF](https://www.scm.com/doc/ADF/index.html) requires a licensed AMS
+installation, an initialized AMS environment, and an interpreter containing
+PLAMS and ASE. This integration is tested with a simulated PLAMS client only;
+it has not been run with a licensed ADF installation. It accepts nonperiodic,
+unconstrained, closed-shell singlets with a positive even electron count.
+Use `--method PBE --basis TZP`; TZP is an ADF Slater-type orbital basis,
+not a Gaussian basis. The calculation specifies an all-electron basis,
+scalar ZORA relativity, and equal primary and secondary SCF thresholds of
+1e-6. `--nprocs` sets the number of AMS processes. Basis availability depends
+on the installation and elements.
+
+**ADF energy is referenced to neutral spherical atomic fragments, not to bare
+nuclei and electrons.** The reported eV value is the normal AMS/ADF energy,
+not an absolute electronic total energy; do not directly compare it with
+absolute energies from other engines. See SCM's
+[bond energy documentation](https://www.scm.com/doc/ADF/Input/Bond_energy_analysis.html).
+Metadata records `adf_energy_reference`. The workflow rejects jobs reporting
+any AMS or ADF warning, including warnings unrelated to convergence; normal
+termination alone does not independently prove SCF convergence. Inspect the
+ADF output and validate the result.
 
 [Matlantis PFP](https://matlantis.com/en/product/about-pfp/) is a commercial
 machine-learned potential, not an electronic-structure calculation. A
@@ -1283,6 +1311,9 @@ The archived executable does not report a version.
 FermiNet writes `geometry.xyz`, `ferminet-input.json`, `ferminet-result.json`,
 `ferminet-worker.log`, and training data under `ferminet-training/`. Metadata
 identifies the energy estimator as `last_training_batch`.
+ADF writes `geometry.xyz`, `adf-input.json`, `adf-result.json`, and
+`adf-worker.log`, with PLAMS job files under `adf-plams/`. Metadata records
+the ADF release and fragment energy reference.
 Matlantis writes `geometry.json`, `matlantis-input.json`, `matlantis-result.json`,
 and `matlantis-worker.log`; metadata records the requested model version,
 calculation mode, and client version. Diagnostic logs may contain provider
@@ -1429,6 +1460,10 @@ and `lightaimd_basis_path` to the local BSE JSON file.
 For FermiNet, set `engine="ferminet"`, `method="FermiNet"`, and the
 `ferminet_iterations`, `ferminet_batch_size`, and
 `ferminet_pretrain_iterations` options explicitly.
+
+For ADF, set `engine="adf"`, `method="PBE"`, `basis="TZP"`, and
+`executable` to the configured AMS Python interpreter. Its returned energy is
+fragment-referenced, as described above.
 
 For Matlantis, set `engine="matlantis"`, `method="PFP"`, `basis="none"`,
 an explicit `matlantis_model_version`, and `matlantis_allow_remote=True`.
