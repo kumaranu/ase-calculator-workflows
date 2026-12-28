@@ -5,7 +5,7 @@ geometries. The electronic-structure engines are Gaussian, ORCA, NWChem, Psi4,
 PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
 Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and Molpro.
 MACE-OFF23, TorchANI's ANI-2x, and AIMNet2 provide machine-learned molecular potentials;
-MACE-MP, CHGNet, MatGL/M3GNet, and MatterSim provide machine-learned materials potentials. FAIR-Chem
+MACE-MP, CHGNet, MatGL/M3GNet, MatterSim, and ORB provide machine-learned materials potentials. FAIR-Chem
 UMA provides machine-learned potentials for molecules and materials. OpenMM,
 AMBER, and experimental GROMACS support evaluate user-parameterized molecular mechanics systems. NequIP and DeePMD-kit
 run user-supplied machine-learned potentials. LAMMPS
@@ -44,7 +44,9 @@ checkpoint. TorchANI requires an interpreter with ASE, PyTorch, and `torchani`.
 CHGNet requires an interpreter with `chgnet` and ASE installed. UMA requires
 `fairchem-core` and ASE, plus a local UMA checkpoint. MatGL requires an
 interpreter with MatGL and ASE, plus a local M3GNet potential. MatterSim requires
-Python 3.12 or 3.13 with MatterSim 1.2.5 and ASE, plus a local checkpoint. NequIP requires
+Python 3.12 or 3.13 with MatterSim 1.2.5 and ASE, plus a local checkpoint. ORB
+requires Python 3.12 or later with `orb-models==0.7.0`, ASE, and a local
+checkpoint. NequIP requires
 an interpreter with NequIP 0.19.3 through 0.19.x and ASE, plus a compatible
 compiled model. DeePMD-kit requires an interpreter with DeePMD-kit 3.2.1
 through 3.2.x, ASE, a compatible backend, and a local model. AIMNet2 requires
@@ -88,6 +90,7 @@ ASE_WORKFLOWS_CHGNET_PYTHON=/path/to/chgnet-env/bin/python python -m pytest
 ASE_WORKFLOWS_UMA_PYTHON=/path/to/uma-env/bin/python ASE_WORKFLOWS_UMA_MODEL=/path/to/uma.pt python -m pytest
 ASE_WORKFLOWS_MATGL_PYTHON=/path/to/matgl-env/bin/python ASE_WORKFLOWS_MATGL_MODEL=/path/to/matgl-model python -m pytest
 ASE_WORKFLOWS_MATTERSIM_PYTHON=/path/to/mattersim-env/bin/python ASE_WORKFLOWS_MATTERSIM_MODEL=/path/to/mattersim.pth python -m pytest
+ASE_WORKFLOWS_ORB_PYTHON=/path/to/orb-env/bin/python ASE_WORKFLOWS_ORB_MODEL=/path/to/orb-v3.ckpt python -m pytest
 ASE_WORKFLOWS_NEQUIP_PYTHON=/path/to/nequip-env/bin/python ASE_WORKFLOWS_NEQUIP_MODEL=/path/to/silicon.nequip.pt2 python -m pytest
 ASE_WORKFLOWS_DEEPMD_PYTHON=/path/to/deepmd-env/bin/python ASE_WORKFLOWS_DEEPMD_MODEL=/path/to/water.pth python -m pytest
 ASE_WORKFLOWS_AIMNET2_PYTHON=/path/to/aimnet-env/bin/python ASE_WORKFLOWS_AIMNET2_MODEL=/path/to/aimnet2_wb97m_d3_0.pt python -m pytest
@@ -259,6 +262,11 @@ ase-single-point --geometry crystal.cif --output crystal-mattersim \
   --engine mattersim --executable /path/to/mattersim-env/bin/python \
   --method MatterSim --basis none --charge 0 --multiplicity 1 \
   --mattersim-model-path /path/to/mattersim-v1.0.0-1M.pth --nprocs 1
+
+ase-single-point --geometry crystal.cif --output crystal-orb \
+  --engine orb --executable /path/to/orb-env/bin/python \
+  --method orb-v3-conservative-inf-omat --basis none --charge 0 --multiplicity 1 \
+  --orb-model-path /path/to/orb-v3-conservative-inf-omat.ckpt --nprocs 1
 
 ase-single-point --geometry crystal.cif --output crystal-nequip \
   --engine nequip --executable /path/to/nequip-env/bin/python \
@@ -653,6 +661,30 @@ charges, magnetic moments, tags, velocities, and input metadata are ignored.
 Accuracy depends on the checkpoint and cannot be inferred from its name.
 Validate predictions against appropriate references. Only energy is exposed,
 not forces, stress, or optimization.
+
+ORB is a machine-learned potential, not an electronic-structure calculation.
+Install `orb-models==0.7.0` and ASE in a separate Python 3.12 or later
+environment. Obtain the
+[ORB v3 conservative inf OMat checkpoint](https://orbitalmaterials-public-models.s3.us-west-1.amazonaws.com/forcefields/orb-v3/orb-v3-conservative-inf-omat-20250404.ckpt)
+separately, verify its terms and provenance, and supply its path via
+`--orb-model-path`. The workflow never downloads a model. Only trusted
+compatible weights should be used; the checkpoint checksum and package version
+are recorded, but the workflow cannot verify whether weights are official or
+fine-tuned. CPU testing used ORB 0.7.0, PyTorch 2.8.0, and the linked
+checkpoint; CUDA has not been tested.
+
+Use `--method orb-v3-conservative-inf-omat --basis none --charge 0
+--multiplicity 1`. Charge, multiplicity, and basis are placeholders. This
+integration accepts only unconstrained, fully periodic structures with a
+finite full-rank cell and atomic numbers 1-117. Initial charges, magnetic
+moments, tags, velocities, and metadata are ignored. CPU is the default;
+`--orb-device cuda` selects CUDA and `--nprocs` sets PyTorch and BLAS/OpenMP
+threads. Inference uses `float32-highest` precision without compilation. The
+model's 6 Angstrom cutoff and maximum 120 neighbors per atom can limit accuracy;
+despite its name, `inf` is not mathematically unlimited. The model was trained
+on bulk materials and may be inaccurate outside its training domain. Validate
+results independently. Only energy is exposed, not forces, stress, or
+optimization.
 
 MatterSim is a machine-learned potential, not an electronic-structure
 calculation. Install `mattersim==1.2.5` and ASE in a Python 3.12 or 3.13
@@ -1083,6 +1115,9 @@ are not copied.
 MatterSim writes `geometry.json`, `mattersim-input.json`,
 `mattersim-result.json`, and `mattersim-worker.log`; metadata records the
 MatterSim version and checkpoint SHA-256. The checkpoint is not copied.
+ORB writes `geometry.json`, `orb-input.json`, `orb-result.json`, and
+`orb-worker.log`; metadata records the package version and checkpoint SHA-256.
+The checkpoint is not copied.
 NequIP writes `geometry.json`, `nequip-input.json`, `nequip-result.json`, and
 `nequip-worker.log`; metadata records the NequIP version and compiled-model
 SHA-256. The model is not copied.
@@ -1208,6 +1243,10 @@ For MatGL, set `engine="matgl"`, `method="M3GNet"`, `basis="none"`, and
 For MatterSim, set `engine="mattersim"`, `method="MatterSim"`, `basis="none"`,
 and `mattersim_model_path` to a trusted local checkpoint. Optionally set
 `mattersim_device` to `"cpu"` or `"cuda"`.
+
+For ORB, set `engine="orb"`, `method="orb-v3-conservative-inf-omat"`,
+`basis="none"`, and `orb_model_path` to a trusted local checkpoint. Optionally
+set `orb_device` to `"cpu"` or `"cuda"`.
 
 For NequIP, set `engine="nequip"`, `method="NequIP"`, `basis="none"`,
 `nequip_model_path` to a trusted compiled model, and the required
