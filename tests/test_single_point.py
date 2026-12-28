@@ -2761,6 +2761,177 @@ def fake_gpaw(tmp_path, monkeypatch):
 
 
 @pytest.fixture
+def fake_torchani(tmp_path, monkeypatch):
+    (tmp_path / "torch.py").write_text("""\
+import os
+def set_num_threads(count):
+    os.environ["FAKE_TORCH_THREADS"] = str(count)
+""")
+    (tmp_path / "torchani.py").write_text("""\
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+import numpy as np
+from ase.calculators.calculator import Calculator, all_changes
+
+__version__ = "test-torchani"
+
+class Tensor:
+    def detach(self): return self
+    def cpu(self): return self
+    def contiguous(self): return self
+    def numpy(self): return np.array([int(os.environ.get("FAKE_ANI_STATE", "1"))], dtype=np.float64)
+
+def ANI2x(periodic_table_index):
+    class Model:
+        def to(self, device):
+            self.device = device
+            return self
+        def double(self):
+            self.dtype = "float64"
+            return self
+        def state_dict(self):
+            return {"weights": Tensor()}
+        def ase(self):
+            model = self
+            class FakeCalculator(Calculator):
+                implemented_properties = ["energy"]
+                def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+                    super().calculate(atoms, properties, system_changes)
+                    if os.environ.get("FAKE_ANI_FAILURE"):
+                        raise RuntimeError("simulated TorchANI failure")
+                    Path("torchani-recorded.json").write_text(json.dumps({
+                        "periodic_table_index": periodic_table_index,
+                        "device": model.device, "dtype": model.dtype,
+                        "threads": os.environ["FAKE_TORCH_THREADS"],
+                        "environment": [os.environ.get(name) for name in
+                                        ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
+                        "symbols": atoms.get_chemical_symbols(), "positions": atoms.positions.tolist(),
+                    }))
+                    self.results["energy"] = float(os.environ.get("FAKE_ANI_ENERGY", "-5.25"))
+            return FakeCalculator()
+    return Model()
+models = SimpleNamespace(ANI2x=ANI2x)
+""")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path), prepend=os.pathsep)
+
+
+def torchani_config(program, **overrides):
+    values = dict(method="ANI-2x", basis="none")
+    values.update(overrides)
+    return config("torchani", program, **values)
+
+
+@pytest.mark.parametrize("device", [None, "cpu", "cuda"])
+def test_torchani_worker(tmp_path, water, fake_torchani, monkeypatch, device):
+    water.positions += [2.123456789012345, -3, 4]
+    water.set_initial_charges([0.3, -0.1, -0.2])
+    water.set_initial_magnetic_moments([2, 1, 1])
+    original = water.copy()
+    monkeypatch.setenv("OMP_NUM_THREADS", "97")
+    result = run_single_point(water, tmp_path / "run with spaces",
+                              torchani_config(sys.executable, torchani_device=device))
+    recorded = json.loads((result.output_dir / "torchani-recorded.json").read_text())
+    assert recorded["periodic_table_index"] is True
+    assert recorded["device"] == (device or "cpu") and recorded["dtype"] == "float64"
+    assert recorded["threads"] == "2" and recorded["environment"] == ["2"] * 3
+    assert os.environ["OMP_NUM_THREADS"] == "97"
+    assert recorded["symbols"] == ["O", "H", "H"]
+    assert recorded["positions"] == pytest.approx(original.positions, rel=0, abs=1e-15)
+    assert result.energy_ev == pytest.approx(-5.25)
+    metadata = json.loads(result.metadata.read_text())
+    assert metadata["torchani_version"] == "test-torchani"
+    assert re.fullmatch(r"[0-9a-f]{64}", metadata["torchani_model_sha256"])
+    assert water.positions == pytest.approx(original.positions)
+    assert water.get_initial_charges() == pytest.approx(original.get_initial_charges())
+    assert water.get_initial_magnetic_moments() == pytest.approx(original.get_initial_magnetic_moments())
+    assert water.calc is None
+
+
+def test_torchani_model_fingerprint(tmp_path, molecule, fake_torchani, monkeypatch):
+    first = run_single_point(molecule, tmp_path / "first", torchani_config(sys.executable))
+    monkeypatch.setenv("FAKE_ANI_STATE", "2")
+    second = run_single_point(molecule, tmp_path / "second", torchani_config(sys.executable))
+    assert json.loads(first.metadata.read_text())["torchani_model_sha256"] != \
+        json.loads(second.metadata.read_text())["torchani_model_sha256"]
+
+
+@pytest.mark.parametrize("variable,value,message", [
+    ("FAKE_ANI_FAILURE", "1", "simulated TorchANI failure"),
+    ("FAKE_ANI_ENERGY", "nan", "finite energy"),
+])
+def test_torchani_worker_failure(tmp_path, molecule, fake_torchani, monkeypatch, variable, value, message):
+    monkeypatch.setenv(variable, value)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="TorchANI worker failed"):
+        run_single_point(molecule, output, torchani_config(sys.executable))
+    assert message in (output / "torchani-worker.log").read_text()
+    assert not (output / "metadata.json").exists()
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "ANI-1x"}, {"basis": "STO-3G"}, {"charge": 1}, {"multiplicity": 3},
+    {"torchani_device": "gpu"},
+])
+def test_torchani_invalid_settings(tmp_path, molecule, overrides):
+    with pytest.raises(ValueError):
+        run_single_point(molecule, tmp_path / "run", torchani_config(sys.executable, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+def test_torchani_invalid_inputs(tmp_path, molecule):
+    output = tmp_path / "run"
+    with pytest.raises(ValueError, match="supports only"):
+        run_single_point(Atoms("P2"), output, torchani_config(sys.executable))
+    molecule.pbc = True
+    with pytest.raises(ValueError, match="non-periodic"):
+        run_single_point(molecule, output, torchani_config(sys.executable))
+    with pytest.raises(ValueError, match="TorchANI-specific"):
+        run_single_point(Atoms("H2"), output, config("pyscf", sys.executable, torchani_device="cpu"))
+    assert not output.exists()
+
+
+def test_torchani_cli(tmp_path, molecule, fake_torchani, capsys):
+    xyz = tmp_path / "h2.xyz"
+    write(xyz, molecule)
+    assert main(["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+                 "--engine", "torchani", "--executable", sys.executable,
+                 "--method", "ANI2x", "--basis", "none", "--charge", "0",
+                 "--multiplicity", "1"]) == 0
+    assert "Energy:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("symbols,positions", [
+    ("H2", [[0, 0, 0], [0, 0, 0.74]]),
+    ("OH2", [[0, 0, 0], [0, 0.76, 0.59], [0, -0.76, 0.59]]),
+])
+def test_installed_torchani_matches_direct_calculation(tmp_path, symbols, positions):
+    python = os.environ.get("ASE_WORKFLOWS_TORCHANI_PYTHON")
+    if not python:
+        pytest.skip("Set ASE_WORKFLOWS_TORCHANI_PYTHON to a Python with ASE and TorchANI")
+    atoms = Atoms(symbols, positions=positions)
+    result = run_single_point(atoms, tmp_path / "run with spaces", torchani_config(python, nprocs=1))
+    direct = """
+import json
+from ase import Atoms
+import torch
+import torchani
+torch.set_num_threads(1)
+atoms = Atoms(SYMBOLS, positions=POSITIONS)
+atoms.calc = torchani.models.ANI2x(periodic_table_index=True).to("cpu").double().ase()
+print(json.dumps({"energy": atoms.get_potential_energy()}))
+""".replace("SYMBOLS", repr(symbols)).replace("POSITIONS", repr(positions))
+    env = os.environ.copy()
+    env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    process = subprocess.run([python, "-c", direct], cwd=tmp_path, env=env, text=True,
+                             capture_output=True, check=True)
+    reference = json.loads(process.stdout.splitlines()[-1])
+    assert result.energy_ev == pytest.approx(reference["energy"], abs=1e-8)
+    assert json.loads(result.metadata.read_text())["torchani_version"]
+
+
+@pytest.fixture
 def fake_mace(tmp_path, monkeypatch):
     package = tmp_path / "mace"
     package.mkdir()

@@ -74,6 +74,7 @@ class SinglePointConfig:
     siesta_pseudopotentials: dict[str, str] | None = None
     mace_model_path: str | None = None
     mace_device: str | None = None
+    torchani_device: str | None = None
 
 
 @dataclass(frozen=True)
@@ -146,8 +147,8 @@ def _siesta_valence_electrons(atoms: Atoms, pseudos: dict[str, str]) -> int:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off"):
-        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, mopac, openmolcas, dalton, cfour, siesta, or mace_off.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "mace_off", "torchani"):
+        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, mopac, openmolcas, dalton, cfour, siesta, mace_off, or torchani.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -157,6 +158,17 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             raise ValueError(f"{name} must be an integer.")
     if config.multiplicity < 1 or config.nprocs < 1:
         raise ValueError("Multiplicity and nprocs must be positive.")
+    if config.engine == "torchani":
+        if config.method.upper() not in ("ANI-2X", "ANI2X") or config.basis.lower() != "none":
+            raise ValueError("TorchANI requires method ANI-2x and basis none.")
+        if config.charge != 0 or config.multiplicity != 1:
+            raise ValueError("ANI-2x supports only neutral singlets.")
+        if set(atoms.get_chemical_symbols()) - {"H", "C", "N", "O", "F", "S", "Cl"}:
+            raise ValueError("ANI-2x supports only H, C, N, O, F, S, and Cl.")
+        if config.torchani_device not in (None, "cpu", "cuda"):
+            raise ValueError("torchani_device must be cpu or cuda.")
+    elif config.torchani_device is not None:
+        raise ValueError("TorchANI-specific options can only be used with the TorchANI engine.")
     if config.engine == "mace_off":
         if config.method.upper() != "MACE-OFF23" or config.basis.lower() != "none":
             raise ValueError("MACE-OFF requires method MACE-OFF23 and basis none.")
@@ -488,7 +500,7 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
     executable = shutil.which(config.executable)
     if executable is None:
         raise FileNotFoundError(f"Executable not found or not executable: {config.executable}")
-    if config.engine in ("psi4", "pyscf", "gpaw", "mace_off"):
+    if config.engine in ("psi4", "pyscf", "gpaw", "mace_off", "torchani"):
         return Path(executable).absolute()
     if config.engine == "turbomole":
         define = Path(executable).absolute()
@@ -538,6 +550,8 @@ def _settings(config: SinglePointConfig) -> dict:
     if config.engine != "mace_off":
         for name in ("mace_model_path", "mace_device"):
             del settings[name]
+    if config.engine != "torchani":
+        del settings["torchani_device"]
     return settings
 
 
@@ -1577,7 +1591,7 @@ def _run_python_engine(
     atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path
 ) -> _PythonEngineResult:
     engine = config.engine
-    if engine == "mace_off":
+    if engine in ("mace_off", "torchani"):
         write(output / "geometry.xyz", atoms, format="xyz", fmt="% .17g")
     else:
         write(output / "geometry.xyz", atoms, format="xyz")
@@ -1589,7 +1603,7 @@ def _run_python_engine(
     worker = Path(__file__).resolve().with_name(f"_{engine}_worker.py")
     worker_log = output / f"{engine}-worker.log"
     env = os.environ.copy()
-    if engine in ("gpaw", "mace_off"):
+    if engine in ("gpaw", "mace_off", "torchani"):
         for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
             env[name] = str(config.nprocs)
     with worker_log.open("w") as log:
@@ -1603,14 +1617,14 @@ def _run_python_engine(
                 check=True,
             )
         except subprocess.CalledProcessError as exc:
-            engine_name = {"psi4": "Psi4", "pyscf": "PySCF", "gpaw": "GPAW", "mace_off": "MACE-OFF"}[engine]
+            engine_name = {"psi4": "Psi4", "pyscf": "PySCF", "gpaw": "GPAW", "mace_off": "MACE-OFF", "torchani": "TorchANI"}[engine]
             raise RuntimeError(f"{engine_name} worker failed; inspect {worker_log}") from exc
     result = json.loads((output / f"{engine}-result.json").read_text())
-    model_sha256 = result.get("model_sha256") if engine == "mace_off" else None
-    if engine == "mace_off" and (
+    model_sha256 = result.get("model_sha256") if engine in ("mace_off", "torchani") else None
+    if engine in ("mace_off", "torchani") and (
         not isinstance(model_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", model_sha256)
     ):
-        raise RuntimeError(f"MACE-OFF did not report a valid checkpoint checksum; inspect {worker_log}")
+        raise RuntimeError(f"{engine} did not report a valid model checksum; inspect {worker_log}")
     return {
         "energy_ev": result["energy_ev"],
         "ase_version": result["ase_version"],
@@ -1699,10 +1713,10 @@ def run_single_point(
     elif config.engine == "xtb":
         energy, xtb_version = _run_xtb(work, output, config, executable)
         log = output / "xtb.log"
-    elif config.engine in ("psi4", "pyscf", "gpaw", "mace_off"):
+    elif config.engine in ("psi4", "pyscf", "gpaw", "mace_off", "torchani"):
         python_result = _run_python_engine(work, output, config, executable)
         energy = float(python_result["energy_ev"])
-        log = output / {"psi4": "calculation.dat", "pyscf": "pyscf.log", "gpaw": "gpaw.log", "mace_off": "mace_off-worker.log"}[config.engine]
+        log = output / {"psi4": "calculation.dat", "pyscf": "pyscf.log", "gpaw": "gpaw.log", "mace_off": "mace_off-worker.log", "torchani": "torchani-worker.log"}[config.engine]
     else:
         if config.engine == "gaussian":
             calc = Gaussian(
@@ -1757,7 +1771,7 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "gpaw", "mace_off", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta"):
+    if config.engine not in ("psi4", "pyscf", "gpaw", "mace_off", "torchani", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta"):
         write(output / "geometry.xyz", atoms, format="xyz")
     metadata = output / "metadata.json"
     metadata_data = {
@@ -1770,6 +1784,8 @@ def run_single_point(
         metadata_data[f"{config.engine}_version"] = python_result["engine_version"]
         if config.engine == "mace_off":
             metadata_data["mace_model_sha256"] = python_result["model_sha256"]
+        if config.engine == "torchani":
+            metadata_data["torchani_model_sha256"] = python_result["model_sha256"]
     if xtb_version is not None:
         metadata_data["xtb_version"] = xtb_version
     if cp2k_version is not None:

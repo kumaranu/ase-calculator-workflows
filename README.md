@@ -4,7 +4,7 @@ A standalone Python API and CLI for **single-point energies** using ASE
 geometries. The electronic-structure engines are Gaussian, ORCA, NWChem, Psi4,
 PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
 Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, and SIESTA.
-MACE-OFF23 provides a machine-learned molecular potential. LAMMPS
+MACE-OFF23 and TorchANI's ANI-2x provide machine-learned molecular potentials. LAMMPS
 supports a classical Lennard-Jones model for single-element atomic clusters.
 This is separate from the docking website and can be integrated later. Other
 calculators and workflows are not yet implemented.
@@ -34,7 +34,8 @@ parameter directory in `XTBPATH`. For Psi4, PySCF, or GPAW, supply the path to a
 Python interpreter with ASE and the chosen engine installed; for Psi4 this
 is not the Psi4 command-line executable. MACE-OFF also requires a Python
 interpreter with ASE and `mace-torch` installed and a separate local model
-checkpoint. Tests normally use simulated engines.
+checkpoint. TorchANI requires an interpreter with ASE, PyTorch, and `torchani`.
+Tests normally use simulated engines.
 GitHub Actions runs these tests on Python 3.10 through 3.14; tests requiring
 installed calculator engines are skipped in CI.
 To also run the small integration tests:
@@ -63,6 +64,7 @@ ASE_WORKFLOWS_DALTON_EXECUTABLE=/path/to/dalton python -m pytest
 ASE_WORKFLOWS_CFOUR_EXECUTABLE=/path/to/xcfour ASE_WORKFLOWS_CFOUR_GENBAS=/path/to/GENBAS python -m pytest
 ASE_WORKFLOWS_SIESTA_EXECUTABLE=/path/to/siesta ASE_WORKFLOWS_SIESTA_PSEUDOS=/path/to/psml-files python -m pytest
 ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_OFF_MODEL=/path/to/MACE-OFF23_small.model python -m pytest
+ASE_WORKFLOWS_TORCHANI_PYTHON=/path/to/torchani-env/bin/python python -m pytest
 ASE_WORKFLOWS_LAMMPS_EXECUTABLE=/path/to/lmp python -m pytest
 ```
 
@@ -191,6 +193,10 @@ ase-single-point --geometry water.xyz --output water-mace \
   --engine mace_off --executable /path/to/mace-env/bin/python \
   --method MACE-OFF23 --basis none --charge 0 --multiplicity 1 \
   --mace-model-path /path/to/MACE-OFF23_small.model --nprocs 1
+
+ase-single-point --geometry water.xyz --output water-ani \
+  --engine torchani --executable /path/to/torchani-env/bin/python \
+  --method ANI-2x --basis none --charge 0 --multiplicity 1 --nprocs 1
 
 ase-single-point --geometry argon.xyz --output argon-lammps \
   --engine lammps --executable /path/to/lmp --method LJ --basis none \
@@ -399,6 +405,25 @@ Check results against suitable references. Only energies are exposed here;
 forces, optimization, periodic input, charged systems, and open-shell
 systems are not implemented.
 
+TorchANI provides the pretrained [ANI-2x](https://aiqm.github.io/torchani/)
+ensemble, a short-range machine-learned potential, not a quantum-chemistry
+calculation. Install TorchANI, PyTorch, and ASE in the Python environment
+passed as `--executable`; check TorchANI's Python and PyTorch compatibility
+requirements separately from this project's. TorchANI downloads and caches
+its model parameters on first use, so an uncached run requires network access;
+the `TORCHANI_DATA_DIR` environment variable controls its data directory.
+
+The workflow accepts nonperiodic neutral singlets with H, C, N, O, F, S,
+and Cl only. Use `--method ANI-2x --basis none`; basis is a required
+placeholder. The model averages eight networks; CPU and float64 inference
+are used by default, while `--torchani-device cuda` selects CUDA.
+`--nprocs` sets PyTorch intra-op and BLAS/OpenMP thread counts. Initial
+atomic charges, magnetic moments, velocities, and cell are ignored.
+Predictions may be unreliable outside the training domain and lack explicit
+long-range electrostatics. Check results against suitable references. Only
+energies are exposed here; forces, optimization, periodic input, charged
+systems, and open-shell systems are not implemented.
+
 LAMMPS supports a classical, nonperiodic Lennard-Jones `lj/cut` single-point
 energy for neutral, single-element atomic clusters. Set the method to `LJ`,
 the basis to `none`, the charge to 0, and the multiplicity to 1 (a required
@@ -568,6 +593,9 @@ their licenses.
 MACE-OFF writes `mace_off-input.json`, `mace_off-result.json`, and
 `mace_off-worker.log`; metadata records the MACE version and checkpoint
 SHA-256. The checkpoint itself is not copied.
+TorchANI writes `torchani-input.json`, `torchani-result.json`, and
+`torchani-worker.log`; metadata records the TorchANI version and a SHA-256
+fingerprint of the loaded model state (tensor names, types, shapes, and data).
 LAMMPS writes `lammps.in`, `lammps.data`, and `lammps.log`; metadata records
 its version.
 VASP writes its inputs, `OUTCAR`, `vasprun.xml`, `vasp.out`, and a worker log;
@@ -577,7 +605,7 @@ licensed files; handle and share it according to your VASP license.
 The engine may create additional files. Metadata is written last; failure can
 leave a partial directory without metadata. Gaussian and ORCA must report
 normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and LAMMPS; NWChem must report its timing
-marker, and the Psi4, PySCF, GPAW, and MACE-OFF Python calls must return successfully. PySCF,
+marker, and the Psi4, PySCF, GPAW, MACE-OFF, and TorchANI Python calls must return successfully. PySCF,
 CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, ABINIT, FHI-aims, MOPAC, OpenMolcas, Dalton, CFOUR, and SIESTA must also converge their SCF calculations. All engines must return a
 finite energy, but these checks do not establish scientific validity. Check
 the original engine output and convergence.
@@ -644,6 +672,9 @@ mapping element symbols to PSML file paths).
 For MACE-OFF23, set `engine="mace_off"`, `method="MACE-OFF23"`,
 `basis="none"`, and `mace_model_path` to a trusted local checkpoint.
 Optionally set `mace_device` to `"cpu"` or `"cuda"`.
+
+For ANI-2x, set `engine="torchani"`, `method="ANI-2x"`, and `basis="none"`.
+Optionally set `torchani_device` to `"cpu"` or `"cuda"`.
 
 For LAMMPS, set `engine="lammps"`, `method="LJ"`, and `basis="none"`, and
 pass `lammps_epsilon` (eV), `lammps_sigma`, and `lammps_cutoff` (Angstrom)
