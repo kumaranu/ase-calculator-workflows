@@ -7,7 +7,7 @@ Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR
 MACE-OFF23, TorchANI's ANI-2x, AIMNet2, and AceFF provide machine-learned molecular potentials;
 MACE-MP, CHGNet, MatGL/M3GNet, MatterSim, and ORB provide machine-learned materials potentials. FAIR-Chem
 UMA provides machine-learned potentials for molecules and materials. OpenMM,
-AMBER, and experimental GROMACS support evaluate user-parameterized molecular mechanics systems. NequIP and DeePMD-kit
+AMBER, and experimental GROMACS support evaluate user-parameterized molecular mechanics systems. NequIP, DeePMD-kit, and InstaDeep MLIP ViSNet
 run user-supplied machine-learned potentials. LAMMPS
 supports a classical Lennard-Jones model for single-element atomic clusters.
 An optional DFT-D4 dispersion correction is available for selected
@@ -53,7 +53,9 @@ through 3.2.x, ASE, a compatible backend, and a local model. AIMNet2 requires
 Python 3.11 or later with `aimnet` 0.2.6 through 0.2.x and ASE, and an
 official local model.
 AceFF requires `acellera-tensornet==2.0.0`, ASE, and the official AceFF-2.0
-checkpoint in a separate Python environment. OpenMM
+checkpoint in a separate Python environment.
+InstaDeep MLIP requires Python 3.11 through 3.13, `mlip==0.2.6`, ASE,
+and a local MLIP ViSNet zip archive in a separate environment. OpenMM
 requires an interpreter with `openmm` and ASE installed, plus a serialized
 OpenMM System. AMBER requires an interpreter with AmberTools `sander`,
 ParmEd, and ASE, plus a prepared AMBER topology.
@@ -97,6 +99,7 @@ ASE_WORKFLOWS_NEQUIP_PYTHON=/path/to/nequip-env/bin/python ASE_WORKFLOWS_NEQUIP_
 ASE_WORKFLOWS_DEEPMD_PYTHON=/path/to/deepmd-env/bin/python ASE_WORKFLOWS_DEEPMD_MODEL=/path/to/water.pth python -m pytest
 ASE_WORKFLOWS_AIMNET2_PYTHON=/path/to/aimnet-env/bin/python ASE_WORKFLOWS_AIMNET2_MODEL=/path/to/aimnet2_wb97m_d3_0.pt python -m pytest
 ASE_WORKFLOWS_ACEFF_PYTHON=/path/to/aceff-env/bin/python ASE_WORKFLOWS_ACEFF_MODEL=/path/to/aceff_v2.0.ckpt python -m pytest
+ASE_WORKFLOWS_MLIP_PYTHON=/path/to/mlip-env/bin/python python -m pytest
 ASE_WORKFLOWS_DFTD4_PYTHON=/path/to/env-with-pyscf-and-dftd4/bin/python python -m pytest
 ASE_WORKFLOWS_OPENMM_PYTHON=/path/to/openmm-env/bin/python python -m pytest
 ASE_WORKFLOWS_TORCHANI_PYTHON=/path/to/torchani-env/bin/python python -m pytest
@@ -291,6 +294,11 @@ ase-single-point --geometry methane.xyz --output methane-aceff \
   --engine aceff --executable /path/to/aceff-env/bin/python \
   --method AceFF-2.0 --basis none --charge 0 --multiplicity 1 \
   --aceff-model-path /path/to/aceff_v2.0.ckpt --nprocs 1
+
+ase-single-point --geometry water.xyz --output water-mlip \
+  --engine mlip --executable /path/to/mlip-env/bin/python \
+  --method ViSNet --basis none --charge 0 --multiplicity 1 \
+  --mlip-model-path /path/to/visnet.zip --nprocs 1
 
 ase-single-point --geometry water.xyz --output water-uma \
   --engine uma --executable /path/to/uma-env/bin/python \
@@ -593,6 +601,28 @@ upstream calculator's default. CPU is the default; `--aceff-device cuda`
 selects CUDA and `--nprocs` sets PyTorch and BLAS/OpenMP thread counts. CPU
 testing used TensorNet 2.0.0 and PyTorch 2.8.0; CUDA has not been tested.
 Only energy is exposed, not forces or optimization.
+
+InstaDeep [MLIP](https://github.com/instadeepai/mlip) runs a user-supplied
+ViSNet archive, not a PyTorch ViSNet model or the other MLIP architectures.
+Install `mlip==0.2.6` in a separate Python 3.11-3.13 environment. The tested
+CPU dependency combination is `jax==0.8.3` and `flax==0.12.2`; newer
+dependency combinations may be incompatible. Supply a trusted local archive
+using `--mlip-model-path`; no weights are downloaded. The caller must select a
+ViSNet archive with energies in eV, lengths in Angstrom, and suitable training
+data, elements, and energy reference for the system. MLIP checks model element
+compatibility, but the workflow cannot verify the archive's architecture,
+units, or scientific suitability. Check the model's license and your rights:
+the [InstaDeep pretrained models](https://huggingface.co/InstaDeepAI/mlip_models_organics_v2)
+have non-commercial restrictions distinct from the library's code license.
+
+Use `--method ViSNet --basis none --charge 0 --multiplicity 1`. Only neutral
+singlet, nonperiodic, unconstrained structures with an even electron count
+are accepted; charge and multiplicity are passed to MLIP, but whether they
+affect predictions depends on the model. Other input metadata, initial charges,
+magnetic moments, tags, and velocities are ignored. CPU is enforced;
+`--nprocs` sets BLAS/OpenMP thread variables but does not guarantee a limit
+on JAX threads. Only energy is exposed. A randomly initialized model was used
+to test the interface; pretrained model predictions have not been validated.
 
 AIMNet2 is a molecular machine-learned potential, not an electronic-structure
 calculation. Install `aimnet[ase]>=0.2.6,<0.3` in a separate Python 3.11+
@@ -1138,6 +1168,9 @@ checksum of the System XML bytes used. The System XML is not copied.
 UMA writes `geometry.json`, `uma-input.json`, `uma-result.json`, and
 `uma-worker.log`; metadata records the FAIR-Chem version and checkpoint
 SHA-256. The checkpoint is not copied.
+MLIP writes `geometry.xyz`, `mlip-input.json`, `mlip-result.json`, and
+`mlip-worker.log`; metadata records the MLIP version and archive SHA-256.
+The archive is not copied.
 MatGL writes `geometry.json`, `matgl-input.json`, `matgl-result.json`, and
 `matgl-worker.log`. The result records SHA-256 checksums for all three model
 files; metadata records the MatGL version and a combined fingerprint, computed
@@ -1298,6 +1331,9 @@ and `aimnet2_model_path` to an official model file. Optionally set
 For AceFF, set `engine="aceff"`, `method="AceFF-2.0"`, `basis="none"`,
 and `aceff_model_path` to the official checkpoint. Optionally set
 `aceff_device` to `"cpu"` or `"cuda"`.
+
+For MLIP, set `engine="mlip"`, `method="ViSNet"`, `basis="none"`, and
+`mlip_model_path` to the local ViSNet archive.
 
 To apply DFT-D4 to a supported base calculation, set `dftd4_python` to the
 interpreter containing ASE and dftd4.
