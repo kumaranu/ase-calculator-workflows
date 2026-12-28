@@ -5,7 +5,7 @@ geometries. The electronic-structure engines are Gaussian, ORCA, NWChem, Psi4,
 PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
 Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, Molpro, LightAIMD, and FermiNet.
 MACE-OFF23, TorchANI's ANI-2x, AIMNet2, and AceFF provide machine-learned molecular potentials;
-MACE-MP, CHGNet, MatGL/M3GNet, MatterSim, and ORB provide machine-learned materials potentials. FAIR-Chem
+MACE-MP, CHGNet, MatGL/M3GNet, MatterSim, ORB, and Matlantis PFP provide machine-learned materials potentials. FAIR-Chem
 UMA and eSEN provide machine-learned potentials for molecules and materials. OpenMM,
 AMBER, and experimental GROMACS support evaluate user-parameterized molecular mechanics systems. NequIP, DeePMD-kit, and InstaDeep MLIP ViSNet
 run user-supplied machine-learned potentials. LAMMPS
@@ -61,6 +61,8 @@ OpenMM System. AMBER requires an interpreter with AmberTools `sander`,
 ParmEd, and ASE, plus a prepared AMBER topology.
 LightAIMD requires its executable and a local Basis Set Exchange STO-3G JSON file.
 FermiNet requires a separate Python environment with FermiNet and ASE installed.
+Matlantis requires subscription access and a Python environment with its
+`pfp_api_client` and ASE; it is a remote service.
 Tests normally use simulated engines.
 GitHub Actions runs these tests on Python 3.10 through 3.14; tests requiring
 installed calculator engines are skipped in CI.
@@ -326,6 +328,11 @@ ase-single-point --geometry water.xyz --output water-ferminet \
   --ferminet-iterations 10000 --ferminet-batch-size 256 \
   --ferminet-pretrain-iterations 1000
 
+ase-single-point --geometry crystal.extxyz --output crystal-matlantis \
+  --engine matlantis --executable /path/to/matlantis-python \
+  --method PFP --basis none --charge 0 --multiplicity 1 \
+  --matlantis-model-version v8.0.0 --matlantis-allow-remote
+
 ase-single-point --geometry prepared.pdb --output openmm-energy \
   --engine openmm --executable /path/to/openmm-env/bin/python \
   --method OpenMM --basis none --charge 0 --multiplicity 1 \
@@ -339,7 +346,7 @@ ase-single-point --geometry argon.xyz --output argon-lammps \
 
 Input must have exactly one geometry, explicit atoms including hydrogens, and
 finite coordinates. Inputs must be nonperiodic except for MACE-MP, CHGNet,
-OpenMM, UMA, MatGL, NequIP, and DeePMD-kit.
+OpenMM, UMA, MatGL, MatterSim, Matlantis, ORB, NequIP, and DeePMD-kit.
 The method and basis must each be a single
 engine-specific token; arbitrary engine input blocks are not supported. For
 electronic-structure engines, charge is the total integer charge and
@@ -767,6 +774,28 @@ despite its name, `inf` is not mathematically unlimited. The model was trained
 on bulk materials and may be inaccurate outside its training domain. Validate
 results independently. Only energy is exposed, not forces, stress, or
 optimization.
+
+[Matlantis PFP](https://matlantis.com/en/product/about-pfp/) is a commercial
+machine-learned potential, not an electronic-structure calculation. A
+subscription and a suitably configured Matlantis environment containing
+`pfp_api_client` and ASE are required; follow the provider's instructions for
+access and authentication. This integration follows the provider's documented
+ASE calculator API, but has only been tested with a simulated client, not a
+live Matlantis account.
+
+The client sends the structure to Matlantis services. Use
+`--matlantis-allow-remote` only when sharing the geometry is permitted and
+you accept any associated charges. The workflow does not accept or store
+credentials as options. Use `--method PFP --basis none --charge 0
+--multiplicity 1` and an explicit `--matlantis-model-version` such as
+`v8.0.0`. Charge and multiplicity are placeholders. The calculation mode is
+explicitly PBE; the requested model version is recorded but not independently
+verified. The provider determines model availability, supported elements,
+limits, and access. Only nonperiodic or fully periodic unconstrained
+geometries are supported; periodic cells must be finite and full-rank.
+Initial charges, magnetic moments, tags, velocities, and metadata are ignored.
+`--nprocs 1` is a placeholder and does not control remote resources. Only
+energy is exposed. Verify results independently.
 
 MatterSim is a machine-learned potential, not an electronic-structure
 calculation. Install `mattersim==1.2.5` and ASE in a Python 3.12 or 3.13
@@ -1254,6 +1283,10 @@ The archived executable does not report a version.
 FermiNet writes `geometry.xyz`, `ferminet-input.json`, `ferminet-result.json`,
 `ferminet-worker.log`, and training data under `ferminet-training/`. Metadata
 identifies the energy estimator as `last_training_batch`.
+Matlantis writes `geometry.json`, `matlantis-input.json`, `matlantis-result.json`,
+and `matlantis-worker.log`; metadata records the requested model version,
+calculation mode, and client version. Diagnostic logs may contain provider
+details and should be handled accordingly.
 MatGL writes `geometry.json`, `matgl-input.json`, `matgl-result.json`, and
 `matgl-worker.log`. The result records SHA-256 checksums for all three model
 files; metadata records the MatGL version and a combined fingerprint, computed
@@ -1396,6 +1429,9 @@ and `lightaimd_basis_path` to the local BSE JSON file.
 For FermiNet, set `engine="ferminet"`, `method="FermiNet"`, and the
 `ferminet_iterations`, `ferminet_batch_size`, and
 `ferminet_pretrain_iterations` options explicitly.
+
+For Matlantis, set `engine="matlantis"`, `method="PFP"`, `basis="none"`,
+an explicit `matlantis_model_version`, and `matlantis_allow_remote=True`.
 
 For MatGL, set `engine="matgl"`, `method="M3GNet"`, `basis="none"`, and
 `matgl_model_dir` to a trusted local potential directory. Optionally set
