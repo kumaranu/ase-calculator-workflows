@@ -743,6 +743,173 @@ Path("abinit.abo").write_text("\\n".join(lines) + "\\n")
 
 
 @pytest.fixture
+def fake_cfour(tmp_path):
+    path = tmp_path / "fake xcfour"
+    script = """\
+import json
+import os
+from pathlib import Path
+import sys
+
+mode = os.environ.get("FAKE_CFOUR_MODE", "")
+zmat = Path("ZMAT").read_text()
+Path("arguments.json").write_text(json.dumps({
+    "args": sys.argv[1:],
+    "threads": [os.environ.get(name) for name in
+                ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
+    "basis": Path("GENBAS").read_text(),
+}))
+if mode == "failure":
+    sys.exit(7)
+if mode != "missing-version":
+    print("                      Version 2.1")
+if mode != "unconverged":
+    print("  SCF has converged.")
+print("     E(SCF)=        -1.116759309043    0.0000000000D+00")
+print("--executable xvscf finished with status 0 in 0.01 seconds (walltime).")
+energy = "-1.116759309043"
+if "CALC_LEVEL=MP2" in zmat:
+    energy = "-1.129"
+    if mode != "missing-method":
+        print(f" Total MP2 energy = {energy} a.u.")
+    print("--executable xintprc finished with status 0 in 0.01 seconds (walltime).")
+elif "CALC_LEVEL=CCSD" in zmat:
+    energy = "-1.137"
+    if mode != "missing-cc-convergence":
+        print("   The CC iterations have converged.")
+    if mode != "missing-method":
+        if "CALC_LEVEL=CCSD[T]" in zmat:
+            print(f" E(CCSD(T)) = {energy}")
+        else:
+            print(f" The total energy is {energy} a.u.")
+    print("--executable xvcc finished with status 0 in 0.01 seconds (walltime).")
+if mode == "bad-status":
+    print("--executable xjoda finished with status 1 in 0.01 seconds (walltime).")
+final = "NaN" if mode == "nan" else "invalid" if mode == "invalid" else "-2.0" if mode == "mismatch" else energy
+if mode != "missing-energy":
+    print(f"  The final electronic energy is {final} a.u.")
+if mode == "duplicate-energy":
+    print(f"  The final electronic energy is {final} a.u.")
+if mode != "missing-termination":
+    print("  This computation required 0.02 seconds (walltime).")
+"""
+    path.write_text(f"#!{sys.executable}\n" + script)
+    path.chmod(0o755)
+    return str(path)
+
+
+@pytest.fixture
+def fake_genbas(tmp_path):
+    path = tmp_path / "GENBAS source"
+    path.write_text("test basis library\n")
+    return str(path)
+
+
+def cfour_config(program, genbas, **overrides):
+    values = dict(method="HF", basis="STO-3G", nprocs=1, cfour_genbas=genbas)
+    values.update(overrides)
+    return config("cfour", program, **values)
+
+
+@pytest.mark.parametrize("method,level,energy", [
+    ("HF", "SCF", -1.116759309043), ("MP2", "MP2", -1.129),
+    ("CCSD", "CCSD", -1.137), ("CCSD(T)", "CCSD[T]", -1.137),
+])
+def test_cfour_single_point(tmp_path, water, fake_cfour, fake_genbas, method, level, energy):
+    water.positions += [2.0, -3.0, 4.0]
+    water.set_initial_charges([0.3, -0.1, -0.2])
+    water.set_initial_magnetic_moments([2, 1, 1])
+    original = water.copy()
+    result = run_single_point(
+        water, tmp_path / "run with spaces", cfour_config(fake_cfour, fake_genbas, method=method, charge=2),
+    )
+    zmat = (result.output_dir / "ZMAT").read_text()
+    assert f"CALC_LEVEL={level},CHARGE=2,MULTIPLICITY=1,REFERENCE=RHF" in zmat
+    assert "COORD=CARTESIAN,UNITS=ANGSTROM,BASIS=STO-3G" in zmat
+    assert "SYMMETRY=OFF,DERIV_LEVEL=ZERO,FROZEN_CORE=OFF,CC_PROGRAM=VCC" in zmat
+    coords = [line.split() for line in zmat.splitlines()[1:4]]
+    assert [row[0] for row in coords] == water.get_chemical_symbols()
+    assert [[float(value) for value in row[1:]] for row in coords] == pytest.approx(original.positions)
+    assert read(result.output_dir / "geometry.xyz").positions == pytest.approx(original.positions)
+    assert json.loads((result.output_dir / "arguments.json").read_text()) == {
+        "args": [], "threads": ["1"] * 3, "basis": "test basis library\n",
+    }
+    assert result.energy_ev == pytest.approx(energy * Hartree)
+    metadata = json.loads(result.metadata.read_text())
+    assert metadata["cfour_version"] == "2.1"
+    assert metadata["settings"]["cfour_genbas"] == fake_genbas
+    assert water.positions == pytest.approx(original.positions)
+    assert water.get_initial_charges() == pytest.approx(original.get_initial_charges())
+    assert water.get_initial_magnetic_moments() == pytest.approx(original.get_initial_magnetic_moments())
+    assert water.calc is None
+
+
+@pytest.mark.parametrize("mode,method,message", [
+    ("failure", "HF", "failed"), ("unconverged", "HF", "SCF convergence"),
+    ("missing-energy", "HF", "normal termination"), ("duplicate-energy", "HF", "normal termination"),
+    ("missing-termination", "HF", "normal termination"), ("bad-status", "HF", "normal termination"),
+    ("invalid", "HF", "invalid energy"), ("nan", "HF", "finite energy"),
+    ("mismatch", "HF", "energies differ"), ("missing-version", "HF", "version"),
+    ("missing-method", "MP2", "MP2 energy"),
+    ("missing-cc-convergence", "CCSD", "coupled-cluster convergence"),
+    ("missing-method", "CCSD(T)", "CCSD.T. energy"),
+])
+def test_cfour_failures(tmp_path, molecule, fake_cfour, fake_genbas, monkeypatch, mode, method, message):
+    monkeypatch.setenv("FAKE_CFOUR_MODE", mode)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match=message):
+        run_single_point(molecule, output, cfour_config(fake_cfour, fake_genbas, method=method))
+    assert not (output / "metadata.json").exists()
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "B3LYP"}, {"basis": "def2-SVP"}, {"nprocs": 2},
+    {"multiplicity": 2}, {"charge": 2}, {"cfour_genbas": None},
+])
+def test_cfour_invalid_settings(tmp_path, molecule, fake_cfour, fake_genbas, overrides):
+    with pytest.raises(ValueError):
+        run_single_point(molecule, tmp_path / "run", cfour_config(fake_cfour, fake_genbas, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+def test_cfour_genbas_validation(tmp_path, molecule, fake_cfour, fake_genbas):
+    empty = tmp_path / "empty"
+    empty.touch()
+    with pytest.raises(ValueError, match="nonempty GENBAS"):
+        run_single_point(molecule, tmp_path / "run", cfour_config(fake_cfour, str(empty)))
+    with pytest.raises(ValueError, match="CFOUR-specific"):
+        run_single_point(molecule, tmp_path / "run", config("openmolcas", fake_cfour, nprocs=1, cfour_genbas=fake_genbas))
+    assert not (tmp_path / "run").exists()
+
+
+def test_cfour_cli(tmp_path, molecule, fake_cfour, fake_genbas, capsys):
+    xyz = tmp_path / "h2.xyz"
+    write(xyz, molecule)
+    assert main(["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+                 "--engine", "cfour", "--executable", fake_cfour,
+                 "--method", "MP2", "--basis", "STO-3G", "--cfour-genbas", fake_genbas,
+                 "--charge", "0", "--multiplicity", "1"]) == 0
+    assert "Energy:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("method,expected", [
+    ("HF", -74.964328738906), ("MP2", -75.002378696372),
+    ("CCSD", -75.017758174296), ("CCSD(T)", -75.017834877377),
+])
+def test_installed_cfour(tmp_path, method, expected):
+    program = os.environ.get("ASE_WORKFLOWS_CFOUR_EXECUTABLE")
+    genbas = os.environ.get("ASE_WORKFLOWS_CFOUR_GENBAS")
+    if not program or not genbas:
+        pytest.skip("Set ASE_WORKFLOWS_CFOUR_EXECUTABLE and ASE_WORKFLOWS_CFOUR_GENBAS")
+    x = 0.99 * math.sin(math.radians(53))
+    z = 0.99 * math.cos(math.radians(53))
+    atoms = Atoms("OH2", positions=[[0, 0, 0], [x, 0, z], [-x, 0, z]])
+    result = run_single_point(atoms, tmp_path / "run", cfour_config(program, genbas, method=method))
+    assert result.energy_ev / Hartree == pytest.approx(expected, abs=1e-5)
+    assert json.loads(result.metadata.read_text())["cfour_version"]
+
+
+@pytest.fixture
 def fake_dalton(tmp_path):
     path = tmp_path / "dalton"
     script = """\

@@ -68,6 +68,7 @@ class SinglePointConfig:
     aims_species_dir: str | None = None
     castep_vacuum: float | None = None
     castep_cutoff: float | None = None
+    cfour_genbas: str | None = None
 
 
 @dataclass(frozen=True)
@@ -106,8 +107,8 @@ def _validate_positive_setting(config: SinglePointConfig, name: str) -> None:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton"):
-        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, mopac, openmolcas, or dalton.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour"):
+        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, mopac, openmolcas, dalton, or cfour.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -117,6 +118,25 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             raise ValueError(f"{name} must be an integer.")
     if config.multiplicity < 1 or config.nprocs < 1:
         raise ValueError("Multiplicity and nprocs must be positive.")
+    if config.engine == "cfour":
+        if config.method.upper() not in ("HF", "MP2", "CCSD", "CCSD(T)"):
+            raise ValueError("CFOUR method must be HF, MP2, CCSD, or CCSD(T).")
+        if config.basis.upper() not in ("STO-3G", "3-21G", "6-31G", "PVDZ", "PVTZ"):
+            raise ValueError("CFOUR basis must be STO-3G, 3-21G, 6-31G, PVDZ, or PVTZ.")
+        if config.nprocs != 1 or config.multiplicity != 1:
+            raise ValueError("CFOUR currently supports only singlets with nprocs=1.")
+        if int(atoms.numbers.sum()) - config.charge <= 0:
+            raise ValueError("CFOUR requires a positive electron count.")
+        if not isinstance(config.cfour_genbas, str) or not Path(config.cfour_genbas).is_file():
+            raise ValueError("CFOUR requires a readable GENBAS file.")
+        try:
+            with Path(config.cfour_genbas).open("rb") as basis_file:
+                if not basis_file.read(1):
+                    raise ValueError("CFOUR requires a nonempty GENBAS file.")
+        except OSError as exc:
+            raise ValueError("CFOUR requires a readable GENBAS file.") from exc
+    elif config.cfour_genbas is not None:
+        raise ValueError("CFOUR-specific options can only be used with the CFOUR engine.")
     if config.engine in ("openmolcas", "dalton"):
         engine_name = "OpenMolcas" if config.engine == "openmolcas" else "Dalton"
         if config.method.upper() not in ("HF", "PBE", "B3LYP"):
@@ -438,7 +458,101 @@ def _settings(config: SinglePointConfig) -> dict:
     if config.engine != "castep":
         for name in ("castep_vacuum", "castep_cutoff"):
             del settings[name]
+    if config.engine != "cfour":
+        del settings["cfour_genbas"]
     return settings
+
+
+def _parse_cfour_output(text: str, method: str, log_path: Path) -> tuple[float, str]:
+    versions = re.findall(r"(?m)^[ \t]*Version[ \t]+([\w.]+)[ \t]*$", text)
+    if len(versions) != 1:
+        raise RuntimeError(f"CFOUR did not report one version; inspect {log_path}")
+    convergence = list(re.finditer(r"(?m)^[ \t]*SCF has converged\.[ \t]*$", text))
+    energies = list(re.finditer(
+        r"(?m)^[ \t]*The final electronic energy is[ \t]+(\S+)[ \t]+a\.u\.[ \t]*$", text,
+    ))
+    statuses = list(re.finditer(
+        r"(?m)^--executable[ \t]+(\S+)[ \t]+finished with status[ \t]+(-?\d+)\b", text,
+    ))
+    if len(convergence) != 1:
+        raise RuntimeError(f"CFOUR did not report SCF convergence; inspect {log_path}")
+    if (len(energies) != 1 or not convergence[0].end() < energies[0].start()
+            or not re.search(r"(?m)^[ \t]*This computation required\b", text[energies[0].end():])
+            or any(int(status.group(2)) != 0 for status in statuses)
+            or not any(status.group(1) == "xvscf"
+                       and convergence[0].end() < status.start() < energies[0].start()
+                       for status in statuses)):
+        raise RuntimeError(f"CFOUR did not report normal termination; inspect {log_path}")
+    cc_convergence = []
+    if method in ("CCSD", "CCSD(T)"):
+        cc_convergence = list(re.finditer(r"(?m)^[ \t]*The CC iterations have converged\.[ \t]*$", text))
+        if (len(cc_convergence) != 1 or not convergence[0].end() < cc_convergence[0].start() < energies[0].start()
+                or not any(status.group(1) == "xvcc" and status.start() < energies[0].start()
+                           for status in statuses)):
+            raise RuntimeError(f"CFOUR did not report coupled-cluster convergence; inspect {log_path}")
+    energy_patterns = {
+        "HF": r"(?m)^[ \t]*E\(SCF\)[ \t]*=[ \t]*(\S+)",
+        "MP2": r"(?m)^[ \t]*Total MP2 energy[ \t]*=[ \t]*(\S+)[ \t]+a\.u\.",
+        "CCSD": r"(?m)^[ \t]*The total energy is[ \t]+(\S+)[ \t]+a\.u\.",
+        "CCSD(T)": r"(?m)^[ \t]*E\(CCSD\(T\)\)[ \t]*=[ \t]*(\S+)",
+    }
+    method_energies = list(re.finditer(energy_patterns[method], text))
+    if len(method_energies) != 1 or not convergence[0].end() < method_energies[0].start() < energies[0].start():
+        raise RuntimeError(f"CFOUR did not report one {method} energy; inspect {log_path}")
+    if method in ("CCSD", "CCSD(T)") and (
+        not cc_convergence[0].end() < method_energies[0].start()
+        or not any(status.group(1) == "xvcc"
+                   and method_energies[0].end() < status.start() < energies[0].start()
+                   for status in statuses)
+    ):
+        raise RuntimeError(f"CFOUR did not report a converged {method} energy; inspect {log_path}")
+    if method == "MP2" and not any(
+        status.group(1) == "xintprc" and method_energies[0].end() < status.start() < energies[0].start()
+        for status in statuses
+    ):
+        raise RuntimeError(f"CFOUR did not report successful MP2 completion; inspect {log_path}")
+    try:
+        energy, method_energy = (
+            float(match.group(1).replace("D", "E").replace("d", "e"))
+            for match in (energies[0], method_energies[0])
+        )
+    except ValueError as exc:
+        raise RuntimeError(f"CFOUR reported an invalid energy; inspect {log_path}") from exc
+    if not math.isfinite(energy) or not math.isfinite(method_energy):
+        raise RuntimeError(f"CFOUR did not return a finite energy; inspect {log_path}")
+    if not math.isclose(energy, method_energy, rel_tol=0.0, abs_tol=1e-8):
+        raise RuntimeError(f"CFOUR final and {method} energies differ; inspect {log_path}")
+    return energy * Hartree, versions[0]
+
+
+def _run_cfour(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
+    write(output / "geometry.xyz", atoms, format="xyz", fmt="% .17g")
+    coordinates = "\n".join(
+        f"{symbol} " + " ".join(f"{value:.17g}" for value in position)
+        for symbol, position in zip(atoms.get_chemical_symbols(), atoms.positions)
+    )
+    method = config.method.upper()
+    level = {"HF": "SCF", "MP2": "MP2", "CCSD": "CCSD", "CCSD(T)": "CCSD[T]"}[method]
+    (output / "ZMAT").write_text(
+        "ASE single-point calculation\n" + coordinates + "\n\n"
+        f"*CFOUR(COORD=CARTESIAN,UNITS=ANGSTROM,BASIS={config.basis.upper()}\n"
+        f"CALC_LEVEL={level},CHARGE={config.charge},MULTIPLICITY=1,REFERENCE=RHF\n"
+        "SYMMETRY=OFF,DERIV_LEVEL=ZERO,FROZEN_CORE=OFF,CC_PROGRAM=VCC)\n\n"
+    )
+    assert config.cfour_genbas is not None
+    shutil.copyfile(config.cfour_genbas, output / "GENBAS")
+    log_path = output / "cfour.log"
+    env = os.environ.copy()
+    env["PATH"] = str(executable.parent) + os.pathsep + env.get("PATH", os.defpath)
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        env[name] = "1"
+    with log_path.open("w") as log:
+        try:
+            subprocess.run([str(executable)], cwd=output, env=env,
+                           stdout=log, stderr=subprocess.STDOUT, check=True)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"CFOUR failed; inspect {log_path}") from exc
+    return _parse_cfour_output(log_path.read_text(errors="replace"), method, log_path)
 
 
 def _run_dalton(atoms: Atoms, output: Path, config: SinglePointConfig, executable: Path) -> tuple[float, str]:
@@ -1366,8 +1480,12 @@ def run_single_point(
     mopac_version = None
     openmolcas_version = None
     dalton_version = None
+    cfour_version = None
     vasp_result = None
-    if config.engine == "dalton":
+    if config.engine == "cfour":
+        energy, cfour_version = _run_cfour(work, output, config, executable)
+        log = output / "cfour.log"
+    elif config.engine == "dalton":
         energy, dalton_version = _run_dalton(work, output, config, executable)
         log = output / "calculation.out"
     elif config.engine == "openmolcas":
@@ -1471,7 +1589,7 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton"):
+    if config.engine not in ("psi4", "pyscf", "gpaw", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour"):
         write(output / "geometry.xyz", atoms, format="xyz")
     metadata = output / "metadata.json"
     metadata_data = {
@@ -1509,6 +1627,8 @@ def run_single_point(
         metadata_data["openmolcas_version"] = openmolcas_version
     if dalton_version is not None:
         metadata_data["dalton_version"] = dalton_version
+    if cfour_version is not None:
+        metadata_data["cfour_version"] = cfour_version
     if vasp_result is not None:
         metadata_data["vasp_version"] = vasp_result["vasp_version"]
         metadata_data["vasp_pseudopotentials"] = vasp_result["pseudopotentials"]
