@@ -3,7 +3,7 @@
 A standalone Python API and CLI for **single-point energies** using ASE
 geometries. The electronic-structure engines are Gaussian, ORCA, NWChem, Psi4,
 PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
-Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, Molpro, and LightAIMD.
+Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, Molpro, LightAIMD, and FermiNet.
 MACE-OFF23, TorchANI's ANI-2x, AIMNet2, and AceFF provide machine-learned molecular potentials;
 MACE-MP, CHGNet, MatGL/M3GNet, MatterSim, and ORB provide machine-learned materials potentials. FAIR-Chem
 UMA and eSEN provide machine-learned potentials for molecules and materials. OpenMM,
@@ -60,6 +60,7 @@ requires an interpreter with `openmm` and ASE installed, plus a serialized
 OpenMM System. AMBER requires an interpreter with AmberTools `sander`,
 ParmEd, and ASE, plus a prepared AMBER topology.
 LightAIMD requires its executable and a local Basis Set Exchange STO-3G JSON file.
+FermiNet requires a separate Python environment with FermiNet and ASE installed.
 Tests normally use simulated engines.
 GitHub Actions runs these tests on Python 3.10 through 3.14; tests requiring
 installed calculator engines are skipped in CI.
@@ -95,6 +96,7 @@ ASE_WORKFLOWS_CHGNET_PYTHON=/path/to/chgnet-env/bin/python python -m pytest
 ASE_WORKFLOWS_UMA_PYTHON=/path/to/uma-env/bin/python ASE_WORKFLOWS_UMA_MODEL=/path/to/uma.pt python -m pytest
 ASE_WORKFLOWS_ESEN_PYTHON=/path/to/fairchem-env/bin/python ASE_WORKFLOWS_ESEN_MODEL=/path/to/esen_sm_conserving_all.pt python -m pytest
 ASE_WORKFLOWS_LIGHTAIMD_EXECUTABLE=/path/to/lightaimd ASE_WORKFLOWS_LIGHTAIMD_BASIS=/path/to/sto-3g.json python -m pytest
+ASE_WORKFLOWS_FERMINET_PYTHON=/path/to/ferminet-env/bin/python python -m pytest
 ASE_WORKFLOWS_MATGL_PYTHON=/path/to/matgl-env/bin/python ASE_WORKFLOWS_MATGL_MODEL=/path/to/matgl-model python -m pytest
 ASE_WORKFLOWS_MATTERSIM_PYTHON=/path/to/mattersim-env/bin/python ASE_WORKFLOWS_MATTERSIM_MODEL=/path/to/mattersim.pth python -m pytest
 ASE_WORKFLOWS_ORB_PYTHON=/path/to/orb-env/bin/python ASE_WORKFLOWS_ORB_MODEL=/path/to/orb-v3.ckpt python -m pytest
@@ -317,6 +319,12 @@ ase-single-point --geometry water.xyz --output water-lightaimd \
   --engine lightaimd --executable /path/to/lightaimd \
   --method HF --basis STO-3G --charge 0 --multiplicity 1 \
   --lightaimd-basis-path /path/to/sto-3g.json --nprocs 1
+
+ase-single-point --geometry water.xyz --output water-ferminet \
+  --engine ferminet --executable /path/to/ferminet-env/bin/python \
+  --method FermiNet --basis sto-3g --charge 0 --multiplicity 1 \
+  --ferminet-iterations 10000 --ferminet-batch-size 256 \
+  --ferminet-pretrain-iterations 1000
 
 ase-single-point --geometry prepared.pdb --output openmm-energy \
   --engine openmm --executable /path/to/openmm-env/bin/python \
@@ -874,6 +882,27 @@ shared machines. Inputs and results should be checked independently; only
 single-point energies are exposed. A CPU build of the archived source was
 compared with PySCF for H2, H2O, and H3+.
 
+[FermiNet](https://github.com/google-deepmind/ferminet) is research software
+that trains a neural wavefunction separately for each geometry. Install it
+and ASE in the Python environment passed as `--executable`. This initial
+interface supports neutral, nonperiodic, unconstrained systems of elements
+H through Kr using the default FermiNet architecture and the Adam optimizer,
+on CPU.
+Explicitly provide training iterations, walker batch size, and HF pretraining
+iterations. With zero pretraining iterations specify `--basis none`; otherwise
+the basis is used for PySCF HF pretraining, not for the final wavefunction.
+The CPU smoke tests used upstream commit `e9d5a604d15c617864e7caefd948d87453b01ae6`,
+JAX/JAXlib 0.8.2, and kfac-jax 0.0.8. Newer JAX 0.12.2 failed with the
+upstream kfac-jax API; dependency versions may need to be pinned.
+
+The returned energy is the **last training batch's stochastic energy estimate**,
+not a convergence-checked result or an independent fixed-wavefunction inference
+average. It can be inaccurate even when the run succeeds, and has no calculated
+uncertainty. Training can be very expensive; inspect the full training statistics
+and independently validate convergence before scientific use. The required
+`--nprocs 1` is a placeholder: JAX may create additional threads, so it is not
+a CPU resource limit. Use care on shared machines.
+
 OpenMM evaluates a pre-parameterized molecular mechanics System, not a
 quantum-chemistry calculation. Install `openmm` and ASE in the Python
 environment passed as `--executable`, and supply an OpenMM
@@ -1222,6 +1251,9 @@ The archive is not copied.
 LightAIMD writes `geometry.xyz`, a snapshot `lightaimd-basis.json`, and
 `lightaimd.log`; metadata records the executable and basis SHA-256 digests.
 The archived executable does not report a version.
+FermiNet writes `geometry.xyz`, `ferminet-input.json`, `ferminet-result.json`,
+`ferminet-worker.log`, and training data under `ferminet-training/`. Metadata
+identifies the energy estimator as `last_training_batch`.
 MatGL writes `geometry.json`, `matgl-input.json`, `matgl-result.json`, and
 `matgl-worker.log`. The result records SHA-256 checksums for all three model
 files; metadata records the MatGL version and a combined fingerprint, computed
@@ -1360,6 +1392,10 @@ For molecular eSEN, use the same `engine="uma"` configuration with
 
 For LightAIMD, set `engine="lightaimd"`, `method="HF"`, `basis="STO-3G"`,
 and `lightaimd_basis_path` to the local BSE JSON file.
+
+For FermiNet, set `engine="ferminet"`, `method="FermiNet"`, and the
+`ferminet_iterations`, `ferminet_batch_size`, and
+`ferminet_pretrain_iterations` options explicitly.
 
 For MatGL, set `engine="matgl"`, `method="M3GNet"`, `basis="none"`, and
 `matgl_model_dir` to a trusted local potential directory. Optionally set
