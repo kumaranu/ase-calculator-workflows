@@ -743,6 +743,166 @@ Path("abinit.abo").write_text("\\n".join(lines) + "\\n")
 
 
 @pytest.fixture
+def fake_dalton(tmp_path):
+    path = tmp_path / "dalton"
+    script = """\
+import json
+import os
+from pathlib import Path
+import sys
+
+mode = os.environ.get("FAKE_DALTON_MODE", "")
+Path("arguments.json").write_text(json.dumps({
+    "args": sys.argv[1:],
+    "launcher": os.environ.get("DALTON_LAUNCHER"),
+    "processes": os.environ.get("DALTON_NUM_MPI_PROCS"),
+    "outfile": os.environ.get("OUTFIL"),
+    "threads": [os.environ.get(name) for name in
+                ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")],
+}))
+if mode == "failure":
+    sys.exit(7)
+if mode == "missing-output":
+    sys.exit(0)
+method = "DFT" if ".DFT" in Path("calculation.dal").read_text() else "HF"
+energy = "NaN" if mode == "nan" else "invalid" if mode == "invalid" else "-1.116759309043"
+converged = "-1.0" if mode == "mismatch" else "-1.116759309043"
+lines = []
+if mode != "missing-version":
+    lines.append("    This is output from DALTON release Dalton2018.2 (2019)")
+if mode != "unconverged":
+    lines.append(f"@     Converged SCF energy, gradient: {converged} 1.0D-08")
+if mode != "missing-energy":
+    lines.append(f"@    Final {method} energy:  {energy}")
+if mode == "duplicate-energy":
+    lines.append(f"@    Final {method} energy:  {energy}")
+if mode != "missing-termination":
+    lines.extend([" | End of Wave Function Section (SIRIUS) |",
+                  " Total wall time used in DALTON: 0.00 seconds"])
+Path("calculation.out").write_text("\\n".join(lines) + "\\n")
+"""
+    path.write_text(f"#!{sys.executable}\n" + script)
+    path.chmod(0o755)
+    return str(path)
+
+
+def dalton_config(program, **overrides):
+    values = dict(method="HF", basis="STO-3G", nprocs=1)
+    values.update(overrides)
+    return config("dalton", program, **values)
+
+
+@pytest.mark.parametrize("method", ["HF", "PBE", "B3LYP"])
+def test_dalton_single_point(tmp_path, water, fake_dalton, monkeypatch, method):
+    monkeypatch.setenv("DALTON_LAUNCHER", "custom")
+    monkeypatch.setenv("DALTON_NUM_MPI_PROCS", "8")
+    monkeypatch.setenv("OUTFIL", "elsewhere")
+    water = water[[1, 0, 2]]
+    water.positions += [2.0, -3.0, 4.0]
+    water.set_initial_charges([0.3, -0.1, -0.2])
+    water.set_initial_magnetic_moments([2, 1, 1])
+    original = water.copy()
+    result = run_single_point(water, tmp_path / "run", dalton_config(fake_dalton, method=method, charge=2))
+    mol = (result.output_dir / "calculation.mol").read_text()
+    dal = (result.output_dir / "calculation.dal").read_text()
+    assert "STO-3G" in mol
+    assert "Atomtypes=2 Charge=2 Nosymmetry Angstrom" in mol
+    assert "Charge=8.0 Atoms=1" in mol and "Charge=1.0 Atoms=2" in mol
+    coordinate_lines = [line.split() for line in mol.splitlines() if line.startswith(("H ", "O "))]
+    assert [line[0] for line in coordinate_lines] == ["H", "H", "O"]
+    assert [[float(value) for value in line[1:]] for line in coordinate_lines] == pytest.approx(
+        original.positions[[0, 2, 1]]
+    )
+    assert (".HF\n" in dal) == (method == "HF")
+    assert (f".DFT\n{method}\n" in dal) == (method != "HF")
+    assert read(result.output_dir / "geometry.xyz").positions == pytest.approx(original.positions)
+    assert json.loads((result.output_dir / "arguments.json").read_text()) == {
+        "args": ["-D", "-noappend", "-noarch", "-t", str(result.output_dir / "scratch"),
+                 "-N", "1", "-omp", "1", "calculation"],
+        "launcher": None, "processes": None, "outfile": None, "threads": ["1"] * 3,
+    }
+    assert result.energy_ev == pytest.approx(-1.116759309043 * Hartree)
+    assert json.loads(result.metadata.read_text())["dalton_version"] == "Dalton2018.2"
+    assert water.positions == pytest.approx(original.positions)
+    assert water.get_initial_charges() == pytest.approx(original.get_initial_charges())
+    assert water.get_initial_magnetic_moments() == pytest.approx(original.get_initial_magnetic_moments())
+    assert water.calc is None
+
+
+@pytest.mark.parametrize("mode,message", [
+    ("failure", "failed"), ("missing-output", "did not produce output"),
+    ("unconverged", "SCF convergence"), ("missing-energy", "final energy"),
+    ("duplicate-energy", "final energy"), ("missing-termination", "normal termination"),
+    ("invalid", "invalid energy"), ("nan", "finite energy"),
+    ("mismatch", "energies differ"), ("missing-version", "version"),
+])
+def test_dalton_failures(tmp_path, molecule, fake_dalton, monkeypatch, mode, message):
+    monkeypatch.setenv("FAKE_DALTON_MODE", mode)
+    output = tmp_path / "run"
+    with pytest.raises(RuntimeError, match=message):
+        run_single_point(molecule, output, dalton_config(fake_dalton))
+    assert not (output / "metadata.json").exists()
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "CCSD"}, {"basis": "def2-SVP"}, {"nprocs": 2},
+    {"multiplicity": 2}, {"charge": 2},
+])
+def test_dalton_invalid_settings(tmp_path, molecule, fake_dalton, overrides):
+    with pytest.raises(ValueError):
+        run_single_point(molecule, tmp_path / "run", dalton_config(fake_dalton, **overrides))
+    assert not (tmp_path / "run").exists()
+
+
+def test_dalton_rejects_paths_with_spaces(tmp_path, molecule, fake_dalton):
+    with pytest.raises(ValueError, match="Dalton output paths"):
+        run_single_point(molecule, tmp_path / "run with spaces", dalton_config(fake_dalton))
+    unsafe_dir = tmp_path / "unsafe dir"
+    unsafe_dir.mkdir()
+    unsafe = unsafe_dir / "dalton"
+    unsafe.write_text("#!/bin/sh\nexit 0\n")
+    unsafe.chmod(0o755)
+    with pytest.raises(ValueError, match="Dalton executable paths"):
+        run_single_point(molecule, tmp_path / "run", dalton_config(str(unsafe)))
+    assert not (tmp_path / "run").exists()
+    assert not (tmp_path / "run with spaces").exists()
+
+
+def test_dalton_cli(tmp_path, molecule, fake_dalton, capsys):
+    xyz = tmp_path / "h2.xyz"
+    write(xyz, molecule)
+    assert main(["--geometry", str(xyz), "--output", str(tmp_path / "run"),
+                 "--engine", "dalton", "--executable", fake_dalton,
+                 "--method", "HF", "--basis", "STO-3G",
+                 "--charge", "0", "--multiplicity", "1"]) == 0
+    assert "Energy:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("method,expected", [
+    ("HF", -1.116759309043), ("PBE", -1.152072353773), ("B3LYP", -1.158617468086),
+])
+def test_installed_dalton(tmp_path, method, expected):
+    program = os.environ.get("ASE_WORKFLOWS_DALTON_EXECUTABLE")
+    if not program:
+        pytest.skip("Set ASE_WORKFLOWS_DALTON_EXECUTABLE to run Dalton integration tests")
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
+    result = run_single_point(atoms, tmp_path / "run", dalton_config(program, method=method))
+    assert result.energy_ev / Hartree == pytest.approx(expected, abs=1e-4)
+    assert json.loads(result.metadata.read_text())["dalton_version"]
+
+
+@pytest.mark.parametrize("basis,charge", [("3-21G", 0), ("6-31G", 2), ("6-31G", -2)])
+def test_installed_dalton_water(tmp_path, water, basis, charge):
+    program = os.environ.get("ASE_WORKFLOWS_DALTON_EXECUTABLE")
+    if not program:
+        pytest.skip("Set ASE_WORKFLOWS_DALTON_EXECUTABLE to run Dalton integration tests")
+    result = run_single_point(water, tmp_path / "run", dalton_config(program, basis=basis, charge=charge))
+    assert result.energy_ev < 0
+    text = (result.output_dir / "calculation.out").read_text()
+    assert re.search(rf"Total charge of molecule:\s+{charge}\b", text)
+
+
+@pytest.fixture
 def fake_openmolcas(tmp_path):
     path = tmp_path / "fake pymolcas"
     script = """\
