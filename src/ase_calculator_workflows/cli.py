@@ -15,7 +15,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run an isolated-system single-point calculation.")
     parser.add_argument("--geometry", required=True, help="Single geometry in an ASE-supported format")
     parser.add_argument("--output", required=True, help="New output directory")
-    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton"))
+    parser.add_argument("--engine", required=True, choices=("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour"))
     parser.add_argument("--executable", required=True, help="Engine executable, or Python interpreter for Psi4/PySCF/GPAW")
     parser.add_argument("--method", required=True, help="Engine-specific method, e.g. B3LYP")
     parser.add_argument("--basis", required=True, help="Engine-specific basis, e.g. def2-SVP")
@@ -48,6 +48,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--aims-species-dir", help="FHI-aims species_defaults directory")
     parser.add_argument("--castep-vacuum", type=float, help="CASTEP vacuum padding in Angstrom on each side")
     parser.add_argument("--castep-cutoff", type=float, help="CASTEP plane-wave cutoff in eV")
+    parser.add_argument("--cfour-genbas", help="Path to CFOUR GENBAS basis library")
     args = parser.parse_args(argv)
     try:
         pseudos = args.espresso_pseudopotential
@@ -78,6 +79,7 @@ def main(argv: list[str] | None = None) -> int:
             abinit_pseudopotentials=dict(abinit_pseudos) if abinit_pseudos is not None else None,
             aims_species_dir=args.aims_species_dir,
             castep_vacuum=args.castep_vacuum, castep_cutoff=args.castep_cutoff,
+            cfour_genbas=args.cfour_genbas,
         )
         result = run_single_point(read_geometry(args.geometry), args.output, config)
     except (ValueError, OSError, RuntimeError, CalculatorError, CalledProcessError) as exc:

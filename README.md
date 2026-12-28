@@ -3,7 +3,7 @@
 A standalone Python API and CLI for **single-point energies** using ASE
 geometries. The electronic-structure engines are Gaussian, ORCA, NWChem, Psi4,
 PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
-Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, and Dalton. LAMMPS
+Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, and CFOUR. LAMMPS
 supports a classical Lennard-Jones model for single-element atomic clusters.
 This is separate from the docking website and can be integrated later. Other
 calculators and workflows are not yet implemented.
@@ -57,6 +57,7 @@ ASE_WORKFLOWS_CASTEP_EXECUTABLE=/path/to/castep.serial python -m pytest
 ASE_WORKFLOWS_MOPAC_EXECUTABLE=/path/to/mopac python -m pytest
 ASE_WORKFLOWS_OPENMOLCAS_EXECUTABLE=/path/to/pymolcas python -m pytest
 ASE_WORKFLOWS_DALTON_EXECUTABLE=/path/to/dalton python -m pytest
+ASE_WORKFLOWS_CFOUR_EXECUTABLE=/path/to/xcfour ASE_WORKFLOWS_CFOUR_GENBAS=/path/to/GENBAS python -m pytest
 ASE_WORKFLOWS_LAMMPS_EXECUTABLE=/path/to/lmp python -m pytest
 ```
 
@@ -167,6 +168,10 @@ ase-single-point --geometry water.xyz --output water-openmolcas \
 ase-single-point --geometry water.xyz --output water-dalton \
   --engine dalton --executable /path/to/dalton --method HF --basis STO-3G \
   --charge 0 --multiplicity 1 --nprocs 1
+
+ase-single-point --geometry water.xyz --output water-cfour \
+  --engine cfour --executable /path/to/xcfour --method CCSD --basis PVDZ \
+  --cfour-genbas /path/to/GENBAS --charge 0 --multiplicity 1 --nprocs 1
 
 ase-single-point --geometry argon.xyz --output argon-lammps \
   --engine lammps --executable /path/to/lmp --method LJ --basis none \
@@ -316,6 +321,20 @@ are retained in `scratch/` inside the output directory. Since Dalton launchers
 may not quote paths safely, the resolved output and executable paths may contain
 only letters, digits, `/`, `.`, `_`, and `-` (no spaces). Inherited custom
 Dalton launcher, process-count, and output-file settings are ignored.
+
+CFOUR requires a separately installed and licensed `xcfour` executable and
+its `GENBAS` basis library. Supply the library with `--cfour-genbas`; it is
+copied into the output directory and must contain the selected basis for each
+element. This workflow supports HF, MP2, CCSD, and CCSD(T), using STO-3G,
+3-21G, 6-31G, PVDZ (cc-pVDZ), or PVTZ (cc-pVTZ) for charged or neutral
+singlets with a positive electron count and `nprocs=1`. It uses RHF orbitals,
+all-electron correlation, the VCC coupled-cluster program, Cartesian
+coordinates, and no symmetry. Other numerical settings use CFOUR defaults.
+Initial atomic charges, magnetic moments, velocities, and cell are ignored.
+The final total electronic energy is reported in eV. Inspect the output,
+convergence, basis suitability, and license requirements independently.
+Other methods, spin states, frozen-core calculations, and parallel runs are
+not implemented.
 
 LAMMPS supports a classical, nonperiodic Lennard-Jones `lj/cut` single-point
 energy for neutral, single-element atomic clusters. Set the method to `LJ`,
@@ -478,6 +497,8 @@ OpenMolcas writes `calculation.input`, `geometry.xyz`, and `openmolcas.log`,
 among other output files; metadata records its version.
 Dalton writes `calculation.dal`, `calculation.mol`, `calculation.out`, and
 `dalton-launcher.log`; metadata records its version.
+CFOUR writes `ZMAT`, a copy of `GENBAS`, and `cfour.log`, among other files;
+metadata records its version. Handle the basis library according to its license.
 LAMMPS writes `lammps.in`, `lammps.data`, and `lammps.log`; metadata records
 its version.
 VASP writes its inputs, `OUTCAR`, `vasprun.xml`, `vasp.out`, and a worker log;
@@ -486,9 +507,9 @@ pseudopotential paths. Its output includes a `POTCAR` assembled from your
 licensed files; handle and share it according to your VASP license.
 The engine may create additional files. Metadata is written last; failure can
 leave a partial directory without metadata. Gaussian and ORCA must report
-normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, and LAMMPS; NWChem must report its timing
+normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, and LAMMPS; NWChem must report its timing
 marker, and the Psi4, PySCF, and GPAW Python calls must return successfully. PySCF,
-CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, ABINIT, FHI-aims, MOPAC, OpenMolcas, and Dalton must also converge their SCF calculations. All engines must return a
+CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, ABINIT, FHI-aims, MOPAC, OpenMolcas, Dalton, and CFOUR must also converge their SCF calculations. All engines must return a
 finite energy, but these checks do not establish scientific validity. Check
 the original engine output and convergence.
 
@@ -543,6 +564,9 @@ and choose one of the supported methods and bases above.
 
 For Dalton, set `engine="dalton"`, supply the `dalton` launcher, and choose one
 of the supported methods and bases above.
+
+For CFOUR, set `engine="cfour"`, supply `xcfour`, and pass the path to the
+basis library as `cfour_genbas` to `SinglePointConfig`.
 
 For LAMMPS, set `engine="lammps"`, `method="LJ"`, and `basis="none"`, and
 pass `lammps_epsilon` (eV), `lammps_sigma`, and `lammps_cutoff` (Angstrom)
