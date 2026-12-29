@@ -3,7 +3,7 @@
 A standalone Python API and CLI for **single-point energies** using ASE
 geometries. The electronic-structure engines are Gaussian, ORCA, NWChem, Psi4,
 PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
-Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, SCM ADF, PetaChem TeraChem, Molpro, LightAIMD, and FermiNet.
+Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, SCM ADF, PetaChem TeraChem, Schrödinger Jaguar, Molpro, LightAIMD, and FermiNet.
 MACE-OFF23, TorchANI's ANI-2x, AIMNet2, and AceFF provide machine-learned molecular potentials;
 MACE-MP, CHGNet, MatGL/M3GNet, MatterSim, ORB, and Matlantis PFP provide machine-learned materials potentials. FAIR-Chem
 UMA and eSEN provide machine-learned potentials for molecules and materials. OpenMM,
@@ -63,6 +63,7 @@ LightAIMD requires its executable and a local Basis Set Exchange STO-3G JSON fil
 FermiNet requires a separate Python environment with FermiNet and ASE installed.
 TeraChem requires a licensed installation, its configured environment and an
 available compatible NVIDIA GPU.
+Jaguar requires a licensed installation and a configured local job-control environment.
 ADF requires a licensed AMS installation and a Python interpreter with SCM
 PLAMS and ASE, with the AMS environment configured.
 Matlantis requires subscription access and a Python environment with its
@@ -96,6 +97,7 @@ ASE_WORKFLOWS_DALTON_EXECUTABLE=/path/to/dalton python -m pytest
 ASE_WORKFLOWS_CFOUR_EXECUTABLE=/path/to/xcfour ASE_WORKFLOWS_CFOUR_GENBAS=/path/to/GENBAS python -m pytest
 ASE_WORKFLOWS_MOLPRO_EXECUTABLE=/path/to/molpro python -m pytest
 ASE_WORKFLOWS_TERACHEM_EXECUTABLE=/path/to/terachem python -m pytest tests/test_terachem.py
+ASE_WORKFLOWS_JAGUAR_EXECUTABLE=/path/to/jaguar python -m pytest tests/test_jaguar.py
 ASE_WORKFLOWS_SIESTA_EXECUTABLE=/path/to/siesta ASE_WORKFLOWS_SIESTA_PSEUDOS=/path/to/psml-files python -m pytest
 ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_OFF_MODEL=/path/to/MACE-OFF23_small.model python -m pytest
 ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_MP_MODEL=/path/to/mace-mp.model python -m pytest
@@ -249,6 +251,10 @@ ase-single-point --geometry water.xyz --output water-molpro \
 
 ase-single-point --geometry water.xyz --output water-terachem \
   --engine terachem --executable /path/to/terachem --method HF --basis STO-3G \
+  --charge 0 --multiplicity 1 --nprocs 1
+
+ase-single-point --geometry water.xyz --output water-jaguar \
+  --engine jaguar --executable /path/to/jaguar --method HF --basis STO-3G \
   --charge 0 --multiplicity 1 --nprocs 1
 
 ase-single-point --geometry water.xyz --output water-siesta \
@@ -520,6 +526,24 @@ final energy and completion marker. Its parser is based on the user guide's
 v1.9 output format and may reject other versions. It has only been tested
 with a simulated executable, not licensed TeraChem. Inspect the output and
 verify convergence independently.
+
+[Jaguar](https://www.schrodinger.com/platform/products/jaguar/) requires a licensed
+installation, basis library, and configured Schrödinger environment. This initial
+adapter supports RHF/STO-3G single points for nonperiodic, unconstrained
+singlets containing H through Ne, with a positive even electron count within
+the basis capacity. Initial atomic charges, magnetic moments, velocities and
+cell are ignored. It requests one process and specifies `-HOST localhost`;
+ensure the installation's job-control configuration actually runs localhost
+jobs locally before submitting sensitive geometries. OpenMP and BLAS thread
+settings are set to one but do not guarantee total CPU usage.
+
+The parser checks reported settings, the default printed SCF energy and density
+criteria (at most 5e-5 Hartree and 1e-4, respectively), iteration values,
+final energy and completion. It recognizes output in the publicly available
+Jaguar 13.3 format and may reject other versions, including formats without
+printed criteria. The parser was checked against public output, but execution
+has only been tested with a simulated launcher, not licensed Jaguar. Inspect
+the original output and independently verify convergence.
 
 Molpro requires a separately installed and licensed `molpro` launcher and
 basis library. This initial adapter supports RHF (`--method HF`) with STO-3G,
@@ -1310,6 +1334,8 @@ Molpro writes `calculation.inp`, `calculation.out`, and
 metadata records the Molpro version.
 TeraChem writes `geometry.xyz`, `terachem.in`, `terachem.log`, and scratch
 files; metadata records the TeraChem version.
+Jaguar writes `geometry.xyz`, `calculation.in`, `calculation.out`,
+`jaguar-launcher.log`, and job-control files; metadata records its version.
 SIESTA writes `siesta.fdf`, `siesta.log`, and copies the PSML files as
 `ELEMENT.psml`; metadata records its version. Handle the copies according to
 their licenses.
@@ -1382,9 +1408,9 @@ pseudopotential paths. Its output includes a `POTCAR` assembled from your
 licensed files; handle and share it according to your VASP license.
 The engine may create additional files. Metadata is written last; failure can
 leave a partial directory without metadata. Gaussian and ORCA must report
-normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and LAMMPS; Molpro and TeraChem must report completed RHF output; NWChem must report its timing
+normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and LAMMPS; Molpro, TeraChem, and Jaguar must report completed RHF output; NWChem must report its timing
 marker, and the Psi4, PySCF, GPAW, MACE-OFF, MACE-MP, CHGNet, OpenMM, UMA, MatGL, NequIP, DeePMD-kit, AIMNet2, and TorchANI Python calls must return successfully. PySCF,
-CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, ABINIT, FHI-aims, MOPAC, OpenMolcas, Dalton, CFOUR, Molpro, TeraChem, and SIESTA must also converge their SCF calculations. All engines must return a
+CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, ABINIT, FHI-aims, MOPAC, OpenMolcas, Dalton, CFOUR, Molpro, TeraChem, Jaguar, and SIESTA must also converge their SCF calculations. All engines must return a
 finite energy, but these checks do not establish scientific validity. Check
 the original engine output and convergence.
 
@@ -1451,6 +1477,9 @@ launcher and a supported basis.
 
 For TeraChem, set `engine="terachem"`, `method="HF"`, `basis="STO-3G"`,
 and supply the configured TeraChem executable.
+
+For Jaguar, set `engine="jaguar"`, `method="HF"`, `basis="STO-3G"`,
+and supply the configured Jaguar launcher.
 
 For SIESTA, set `engine="siesta"` and supply `siesta_vacuum` (Angstrom),
 `siesta_mesh_cutoff` (Ry), and `siesta_pseudopotentials` (a dictionary
