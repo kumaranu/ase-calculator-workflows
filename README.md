@@ -3,7 +3,7 @@
 A standalone Python API and CLI for **single-point energies** using ASE
 geometries. The electronic-structure engines are Gaussian, ORCA, NWChem, Psi4,
 PySCF, xTB, CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem,
-Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, SCM ADF, PetaChem TeraChem, Schrödinger Jaguar, Molpro, LightAIMD, and FermiNet.
+Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, SCM ADF, PetaChem TeraChem, Schrödinger Jaguar, Synopsys QuantumATK, Molpro, LightAIMD, and FermiNet.
 MACE-OFF23, TorchANI's ANI-2x, AIMNet2, and AceFF provide machine-learned molecular potentials;
 MACE-MP, CHGNet, MatGL/M3GNet, MatterSim, ORB, and Matlantis PFP provide machine-learned materials potentials. FAIR-Chem
 UMA and eSEN provide machine-learned potentials for molecules and materials. OpenMM,
@@ -64,6 +64,7 @@ FermiNet requires a separate Python environment with FermiNet and ASE installed.
 TeraChem requires a licensed installation, its configured environment and an
 available compatible NVIDIA GPU.
 Jaguar requires a licensed installation and a configured local job-control environment.
+QuantumATK requires a licensed installation and its configured `atkpython` launcher.
 ADF requires a licensed AMS installation and a Python interpreter with SCM
 PLAMS and ASE, with the AMS environment configured.
 Matlantis requires subscription access and a Python environment with its
@@ -98,6 +99,7 @@ ASE_WORKFLOWS_CFOUR_EXECUTABLE=/path/to/xcfour ASE_WORKFLOWS_CFOUR_GENBAS=/path/
 ASE_WORKFLOWS_MOLPRO_EXECUTABLE=/path/to/molpro python -m pytest
 ASE_WORKFLOWS_TERACHEM_EXECUTABLE=/path/to/terachem python -m pytest tests/test_terachem.py
 ASE_WORKFLOWS_JAGUAR_EXECUTABLE=/path/to/jaguar python -m pytest tests/test_jaguar.py
+ASE_WORKFLOWS_QUANTUMATK_PYTHON=/path/to/atkpython python -m pytest tests/test_quantumatk.py
 ASE_WORKFLOWS_SIESTA_EXECUTABLE=/path/to/siesta ASE_WORKFLOWS_SIESTA_PSEUDOS=/path/to/psml-files python -m pytest
 ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_OFF_MODEL=/path/to/MACE-OFF23_small.model python -m pytest
 ASE_WORKFLOWS_MACE_PYTHON=/path/to/mace-env/bin/python ASE_WORKFLOWS_MACE_MP_MODEL=/path/to/mace-mp.model python -m pytest
@@ -255,6 +257,10 @@ ase-single-point --geometry water.xyz --output water-terachem \
 
 ase-single-point --geometry water.xyz --output water-jaguar \
   --engine jaguar --executable /path/to/jaguar --method HF --basis STO-3G \
+  --charge 0 --multiplicity 1 --nprocs 1
+
+ase-single-point --geometry water.xyz --output water-quantumatk \
+  --engine quantumatk --executable /path/to/atkpython --method PBE --basis DZP \
   --charge 0 --multiplicity 1 --nprocs 1
 
 ase-single-point --geometry water.xyz --output water-siesta \
@@ -544,6 +550,20 @@ Jaguar 13.3 format and may reject other versions, including formats without
 printed criteria. The parser was checked against public output, but execution
 has only been tested with a simulated launcher, not licensed Jaguar. Inspect
 the original output and independently verify convergence.
+
+[QuantumATK](https://www.synopsys.com/silicon/quantumatk.html) requires a licensed
+installation and a configured `atkpython`. This initial adapter runs molecular
+LCAO PBE single points with QuantumATK's `GGABasis` double-zeta polarized
+bases for H, C, and O. It accepts nonperiodic, unconstrained, neutral singlets
+with even electron count and `nprocs=1`; atomic charges, magnetic moments,
+velocities and cell are ignored. It uses QuantumATK's other default numerical
+settings and pseudopotentials, which may depend on the release. OpenMP and
+BLAS thread variables are set to one but do not guarantee total CPU usage.
+
+The worker checks `isConverged()` before evaluating `TotalEnergy` in eV.
+Inspect its log for the calculation settings, and verify convergence and the
+energy reference before comparison with other methods. Only simulated
+QuantumATK API tests have been run; a licensed execution is not yet verified.
 
 Molpro requires a separately installed and licensed `molpro` launcher and
 basis library. This initial adapter supports RHF (`--method HF`) with STO-3G,
@@ -1336,6 +1356,8 @@ TeraChem writes `geometry.xyz`, `terachem.in`, `terachem.log`, and scratch
 files; metadata records the TeraChem version.
 Jaguar writes `geometry.xyz`, `calculation.in`, `calculation.out`,
 `jaguar-launcher.log`, and job-control files; metadata records its version.
+QuantumATK writes `geometry.xyz`, `quantumatk-input.json`,
+`quantumatk-result.json`, and `quantumatk-worker.log`; metadata records its version.
 SIESTA writes `siesta.fdf`, `siesta.log`, and copies the PSML files as
 `ELEMENT.psml`; metadata records its version. Handle the copies according to
 their licenses.
@@ -1410,7 +1432,7 @@ The engine may create additional files. Metadata is written last; failure can
 leave a partial directory without metadata. Gaussian and ORCA must report
 normal termination, as must xTB, CP2K, VASP, Quantum ESPRESSO, DFTB+, Q-Chem, Turbomole, GAMESS-US, ABINIT, FHI-aims, CASTEP, MOPAC, OpenMolcas, Dalton, CFOUR, SIESTA, and LAMMPS; Molpro, TeraChem, and Jaguar must report completed RHF output; NWChem must report its timing
 marker, and the Psi4, PySCF, GPAW, MACE-OFF, MACE-MP, CHGNet, OpenMM, UMA, MatGL, NequIP, DeePMD-kit, AIMNet2, and TorchANI Python calls must return successfully. PySCF,
-CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, ABINIT, FHI-aims, MOPAC, OpenMolcas, Dalton, CFOUR, Molpro, TeraChem, Jaguar, and SIESTA must also converge their SCF calculations. All engines must return a
+CP2K, VASP, GPAW, Quantum ESPRESSO, DFTB+, Q-Chem, ABINIT, FHI-aims, MOPAC, OpenMolcas, Dalton, CFOUR, Molpro, TeraChem, Jaguar, QuantumATK, and SIESTA must also converge their SCF calculations. All engines must return a
 finite energy, but these checks do not establish scientific validity. Check
 the original engine output and convergence.
 
@@ -1480,6 +1502,9 @@ and supply the configured TeraChem executable.
 
 For Jaguar, set `engine="jaguar"`, `method="HF"`, `basis="STO-3G"`,
 and supply the configured Jaguar launcher.
+
+For QuantumATK, set `engine="quantumatk"`, `method="PBE"`, `basis="DZP"`,
+and supply the configured `atkpython` launcher.
 
 For SIESTA, set `engine="siesta"` and supply `siesta_vacuum` (Angstrom),
 `siesta_mesh_cutoff` (Ry), and `siesta_pseudopotentials` (a dictionary

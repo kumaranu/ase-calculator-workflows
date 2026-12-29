@@ -30,6 +30,7 @@ from ase.units import Bohr, Hartree, Rydberg, kcal, mol
 from ._gromacs import run_gromacs
 from ._jaguar import run_jaguar
 from ._lightaimd import read_basis as read_lightaimd_basis, run_lightaimd
+from ._quantumatk import run_quantumatk
 from ._terachem import run_terachem
 
 
@@ -184,8 +185,8 @@ def _siesta_valence_electrons(atoms: Atoms, pseudos: dict[str, str]) -> int:
 
 
 def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
-    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "adf", "terachem", "jaguar", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "mattersim", "matlantis", "orb", "nequip", "deepmd", "aimnet2", "aceff", "mlip", "lightaimd", "ferminet", "molpro", "gromacs", "amber"):
-        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, mopac, openmolcas, dalton, cfour, siesta, adf, terachem, jaguar, mace_off, torchani, mace_mp, chgnet, openmm, uma, matgl, mattersim, matlantis, orb, nequip, deepmd, aimnet2, aceff, mlip, lightaimd, ferminet, molpro, gromacs, or amber.")
+    if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf", "xtb", "cp2k", "vasp", "gpaw", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "adf", "terachem", "jaguar", "quantumatk", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "mattersim", "matlantis", "orb", "nequip", "deepmd", "aimnet2", "aceff", "mlip", "lightaimd", "ferminet", "molpro", "gromacs", "amber"):
+        raise ValueError("Unsupported engine; choose gaussian, orca, nwchem, psi4, pyscf, xtb, cp2k, vasp, gpaw, espresso, dftb, qchem, lammps, turbomole, gamess_us, abinit, aims, castep, mopac, openmolcas, dalton, cfour, siesta, adf, terachem, jaguar, quantumatk, mace_off, torchani, mace_mp, chgnet, openmm, uma, matgl, mattersim, matlantis, orb, nequip, deepmd, aimnet2, aceff, mlip, lightaimd, ferminet, molpro, gromacs, or amber.")
     for name in ("method", "basis"):
         value = getattr(config, name)
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*(),._-]*", value):
@@ -218,6 +219,14 @@ def _validate(atoms: Atoms, config: SinglePointConfig) -> Path:
             raise ValueError("Jaguar requires a positive even electron count within the basis capacity.")
         if np.any(atoms.numbers > 10):
             raise ValueError("Jaguar currently supports elements H through Ne.")
+    if config.engine == "quantumatk":
+        if (config.method.upper() != "PBE" or config.basis.upper() != "DZP"
+                or config.charge != 0 or config.multiplicity != 1 or config.nprocs != 1):
+            raise ValueError("QuantumATK requires PBE, DZP, charge 0, multiplicity 1, and nprocs=1.")
+        if not len(atoms) or any(symbol not in ("H", "C", "O") for symbol in atoms.get_chemical_symbols()):
+            raise ValueError("QuantumATK currently supports elements H, C, and O.")
+        if int(atoms.numbers.sum()) % 2:
+            raise ValueError("QuantumATK requires an even electron count.")
     if config.dftd4_python is not None:
         if config.engine not in ("gaussian", "orca", "nwchem", "psi4", "pyscf"):
             raise ValueError("DFT-D4 is supported only with Gaussian, ORCA, NWChem, Psi4, or PySCF.")
@@ -2361,6 +2370,7 @@ def run_single_point(
     molpro_version = None
     terachem_version = None
     jaguar_version = None
+    quantumatk_version = None
     siesta_version = None
     vasp_result = None
     gromacs_result = None
@@ -2384,6 +2394,9 @@ def run_single_point(
     elif config.engine == "jaguar":
         energy, jaguar_version = run_jaguar(work, output, executable, config.charge)
         log = output / "calculation.out"
+    elif config.engine == "quantumatk":
+        energy, quantumatk_version = run_quantumatk(work, output, executable)
+        log = output / "quantumatk-worker.log"
     elif config.engine == "siesta":
         energy, siesta_version = _run_siesta(work, output, config, executable)
         log = output / "siesta.log"
@@ -2494,7 +2507,7 @@ def run_single_point(
             raise RuntimeError(f"{config.engine} did not report normal termination; inspect {log}")
     if not math.isfinite(energy):
         raise RuntimeError(f"{config.engine} did not return a finite energy; inspect {log}")
-    if config.engine not in ("psi4", "pyscf", "gpaw", "adf", "terachem", "jaguar", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "mattersim", "matlantis", "orb", "nequip", "deepmd", "aimnet2", "aceff", "mlip", "lightaimd", "ferminet", "amber", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "molpro", "gromacs"):
+    if config.engine not in ("psi4", "pyscf", "gpaw", "adf", "terachem", "jaguar", "quantumatk", "mace_off", "torchani", "mace_mp", "chgnet", "openmm", "uma", "matgl", "mattersim", "matlantis", "orb", "nequip", "deepmd", "aimnet2", "aceff", "mlip", "lightaimd", "ferminet", "amber", "xtb", "cp2k", "vasp", "espresso", "dftb", "qchem", "lammps", "turbomole", "gamess_us", "abinit", "aims", "castep", "mopac", "openmolcas", "dalton", "cfour", "siesta", "molpro", "gromacs"):
         if config.dftd4_python is not None:
             write(output / "geometry.xyz", atoms, format="xyz", fmt="% .17g")
         else:
@@ -2593,6 +2606,8 @@ def run_single_point(
         metadata_data["terachem_version"] = terachem_version
     if jaguar_version is not None:
         metadata_data["jaguar_version"] = jaguar_version
+    if quantumatk_version is not None:
+        metadata_data["quantumatk_version"] = quantumatk_version
     if gromacs_result is not None:
         metadata_data["gromacs_version"] = gromacs_result[1]
         metadata_data["gromacs_tpr_sha256"] = gromacs_result[2]
